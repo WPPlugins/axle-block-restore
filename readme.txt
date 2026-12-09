@@ -4,7 +4,7 @@ Tags: revisions, block editor, undo, restore, blocks
 Requires at least: 6.6
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.2.0
+Stable tag: 3.3.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -35,10 +35,13 @@ Every restore has **Insert below as a copy**. The old version goes under the cur
 
 **Bring back a deleted block**
 
-1. Open the editor's main menu (⋮ at the top right).
-2. Choose **Restore blocks from a revision**.
-3. Pick a revision. Its blocks are labelled **Not in the post now**, **Changed since** or **Same as now**.
-4. Click **Restore it here** to put a deleted block back where it was.
+1. Click **Restore blocks from a revision** in the Summary panel of the document sidebar, or choose it in the editor's main menu (⋮ at the top right; from WordPress 7.2 it is in the **Panels** submenu).
+2. Pick a revision. Its blocks are labelled **Not in the post now**, **Changed since** or **Same as now**.
+3. Click **Restore it here** to put a deleted block back where it was.
+
+**Catch a deletion before it sticks**
+
+Deleted a section by mistake and kept typing? While you edit, the document sidebar says how many blocks with text you removed since the last save, with **Show them**. They are listed first under **Removed blocks**, each with **Put it back where it was**. This works from the editor's own copy of the last save, so it needs no revisions. If a save removes a whole section (three or more blocks with text, 100 words, or a block with an anchor), a notice after the save offers them back. Short lines you delete in normal editing never trigger it.
 
 **Find text you deleted**
 
@@ -95,7 +98,7 @@ Blocks have no permanent ID between saves, so it compares blocks of the same typ
 
 = Where is the option? I can't see it. =
 
-It appears in the block editor for post types that keep revisions, such as posts and pages. If revisions are turned off for the site (`WP_POST_REVISIONS` set to `false`), there is nothing to restore from.
+It appears in the block editor for post types that keep revisions, such as posts and pages: in the Summary panel of the document sidebar, in each block's menu (⋮), in the editor's main menu (from WordPress 7.2 under **Panels**), and in the command palette. If revisions are turned off for the site (`WP_POST_REVISIONS` set to `false`), there is nothing to restore from.
 
 = Does it work in the Site Editor? =
 
@@ -112,6 +115,18 @@ At the newest 200 revisions, a page at a time, then it offers **Look further bac
 = How far back does the removed blocks list look? =
 
 At the newest 20 revisions. Developers can change that with the `axleBlockRestore.removedRevisions` filter. A block you only edited is not "removed": it has to have no block of the same type with similar words left in the post. A rewritten block is listed with the label **Rewritten since**.
+
+= Will it nag me every time I delete something? =
+
+No. The sidebar only counts blocks with at least five words, or an anchor, and the notice after a save only shows when that save removed three or more of them, 100 words, or a block with an anchor. Developers can change both with the `axleBlockRestore.sinceSaveMinWords` and `axleBlockRestore.removedOnSaveNotice` filters, or turn the whole thing off with `axleBlockRestore.sinceSaveEnabled`.
+
+= Does it work in locked templates? =
+
+Yes, partly. Where a template is locked, or a block only allows some blocks inside it, WordPress refuses a new block, so replacing a whole block or inserting a copy is refused there: the window stays open and says that nothing changed. **Restore content only** and **Restore styling only** change the block where it is, which a lock allows.
+
+= Does the WP-CLI restore change the rest of the post? =
+
+No. Without `--user`, WP-CLI saves the rest of the post as it is. With `--user`, that person's rights apply, as in the editor: for someone who may not post unfiltered HTML, WordPress filters the whole post.
 
 = Who can copy blocks from another post? =
 
@@ -132,6 +147,12 @@ Attributes with `role: content` in a block's `block.json`, and text read from th
 7. A colleague's unsaved work, listed first in the revision list, with its age.
 
 == Changelog ==
+
+= 3.3.0 =
+* New: catch blocks removed since the last save, and open the restore window from the document sidebar
+* Fix: tell the truth about every restore and restore the right block
+* Fix: open the phone toolbar's Axle menus from the bar's edge
+* Fix: match WordPress core layout on every screen size
 
 = 3.2.0 =
 * Fix: meet WordPress.org guidelines

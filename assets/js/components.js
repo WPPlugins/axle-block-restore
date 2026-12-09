@@ -17,7 +17,7 @@
 	const { addQueryArgs } = wp.url;
 	const { dateI18n, getSettings: getDateSettings, humanTimeDiff } = wp.date;
 	const { applyFilters, doAction } = wp.hooks;
-	const speak = ( message ) => ( wp.a11y && wp.a11y.speak ? wp.a11y.speak( message ) : undefined );
+	const speak = ( message, politeness ) => ( wp.a11y && wp.a11y.speak ? wp.a11y.speak( message, politeness ) : undefined );
 
 	/**
 	 * Revisions loaded at a time. Read when the window opens, so filters added by
@@ -104,7 +104,8 @@
 	 */
 	function historySettings() {
 		/**
-		 * Filters how alike two versions of a block must be for the block history to follow it from one revision to the next.
+		 * Filters how alike two versions of a block must be for the block history to follow it from one revision to the next,
+		 * and for the whole-post view to compare a block of a revision with the same block now.
 		 *
 		 * @param {{similarity: number, positionSimilarity: number}} settings `similarity`: the share of words two versions share (default 0.5). `positionSimilarity`: the share needed when the block sits at the same place and is the same type (default 0.2).
 		 */
@@ -282,16 +283,74 @@
 	}
 
 	/**
-	 * Undoes the last change in the editor, the same step Ctrl+Z (⌘Z) undoes.
+	 * Whether a block is in the editor. The editor quietly leaves a new block out where a
+	 * template lock, or the list of blocks a place allows, refuses it.
+	 *
+	 * @param {string} clientId Block client ID.
+	 * @return {boolean} True when the block is there.
 	 */
-	function undoLast() {
-		const editor = wp.data.dispatch( 'core/editor' );
-		const core = wp.data.dispatch( 'core' );
-		if ( editor && editor.undo ) {
-			editor.undo();
-		} else if ( core && core.undo ) {
-			core.undo();
-		}
+	function inEditor( clientId ) {
+		return !! wp.data.select( 'core/block-editor' ).getBlock( clientId );
+	}
+
+	/**
+	 * Attributes that turn a block's attributes into others when merged in: every key of `next`, and nothing for keys only `now` has.
+	 *
+	 * @param {Object} now  Attributes the block has.
+	 * @param {Object} next Attributes it should have.
+	 * @return {Object} Attributes for updateBlockAttributes().
+	 */
+	function attributesFor( now, next ) {
+		const out = Object.assign( {}, next );
+		Object.keys( now || {} ).forEach( ( key ) => {
+			if ( ! ( key in out ) ) {
+				out[ key ] = undefined;
+			}
+		} );
+		return out;
+	}
+
+	// IDs of the notices a restore shows. One at a time: a new restore replaces the notice of the one before.
+	const RESTORE_NOTICES = [ 'axle-block-restore-copy', 'axle-block-restore-restored' ];
+	let stopWatching = () => undefined;
+
+	/**
+	 * Takes a restore's notice away once the restored block is edited or gone, so its Undo never takes back more than the restore.
+	 *
+	 * @param {string} noticeId Notice to take away.
+	 * @param {string} clientId The restored block.
+	 */
+	function watchRestored( noticeId, clientId ) {
+		stopWatching();
+		const reader = wp.data.select( 'core/block-editor' );
+		let seen = reader.getBlock( clientId );
+		const print = seen ? matching.signature( seen ) : '';
+		let unsubscribe = () => undefined;
+		const stop = () => {
+			unsubscribe();
+			if ( stopWatching === stop ) {
+				stopWatching = () => undefined;
+			}
+		};
+
+		unsubscribe = wp.data.subscribe( () => {
+			if ( ! wp.data.select( 'core/notices' ).getNotices().some( ( notice ) => notice.id === noticeId ) ) {
+				stop();
+				return;
+			}
+			const now = reader.getBlock( clientId );
+			if ( now === seen ) {
+				return;
+			}
+			// A new object for the same block can mean nothing changed, so compare what it holds.
+			if ( now && matching.signature( now ) === print ) {
+				seen = now;
+				return;
+			}
+			stop();
+			wp.data.dispatch( 'core/notices' ).removeNotice( noticeId );
+		} );
+		stopWatching = stop;
 	}
 
 	/**
@@ -826,6 +885,8 @@
 					__nextHasNoMarginBottom: true,
 				} ),
 			rows.map( ( { item, variants, byMode }, index ) => {
+				// One primary action per view, as in core: the first block that can be restored.
+				const primary = index === rows.findIndex( ( row ) => ! row.item.same ) ? 'primary' : 'secondary';
 				const notes = [];
 				if ( byMode.content && byMode.content.same ) {
 					notes.push( __( 'The content is the same as now.', 'axle-block-restore' ) );
@@ -852,7 +913,7 @@
 						: el(
 								Fragment,
 								null,
-								el( Button, { variant: 'primary', onClick: () => onRestore( 'replace', item.block ) }, __( 'Replace current block', 'axle-block-restore' ) ),
+								el( Button, { variant: primary, onClick: () => onRestore( 'replace', item.block ) }, __( 'Replace current block', 'axle-block-restore' ) ),
 								byMode.content &&
 									el(
 										Button,
@@ -879,12 +940,15 @@
 	 * @param {Object} props Revision, current blocks, query, focus text and callbacks.
 	 * @return {Element} List.
 	 */
-	function RevisionBlocks( { revision, current, query, focusText, onReplaceAt, onInsertAt, onInsertBelow, onRestoreInner } ) {
+	function RevisionBlocks( { revision, current, settings, query, focusText, onReplaceAt, onInsertAt, onInsertBelow, onRestoreInner } ) {
 		const [ showAll, setShowAll ] = useState( !! focusText );
-		const statuses = matching.classify( revision.top, current );
-		const items = revision.top.map( ( item, index ) => ( { item, index, status: statuses[ index ] } ) );
+		// Each block is compared with the same block now, found by the matcher, never with whatever sits at its old index.
+		const paired = useMemo( () => matching.pairBlocks( revision.top, current, settings ), [ revision, current, settings ] );
+		const items = revision.top.map( ( item, index ) => ( { item, index, status: paired.pairs[ index ].status, at: paired.pairs[ index ].current } ) );
 		const differing = items.filter( ( row ) => 'same' !== row.status );
 		const shown = showAll ? items : differing;
+		// One primary action per view, as in core: the first block that can be restored.
+		const firstActionable = shown.findIndex( ( row ) => 'same' !== row.status );
 		const labels = {
 			same: __( 'Same as now', 'axle-block-restore' ),
 			changed: __( 'Changed since', 'axle-block-restore' ),
@@ -911,17 +975,17 @@
 				__nextHasNoMarginBottom: true,
 			} ),
 			! shown.length && el( Notice, { status: 'info', isDismissible: false }, __( 'Every block in this revision is the same as in the post now.', 'axle-block-restore' ) ),
-			shown.map( ( row ) =>
+			shown.map( ( row, position ) =>
 				el( BlockCard, {
 					key: row.index,
 					item: row.item,
 					query,
 					focused: !! focusText && row.item.text.indexOf( focusText ) !== -1,
-					compareText: 'changed' === row.status ? current[ row.index ].text : null,
+					compareText: 'changed' === row.status ? current[ row.at ].text : null,
 					status: { type: row.status, label: labels[ row.status ] },
 					inner:
 						'changed' === row.status
-							? el( InnerChanges, { old: row.item.block, cur: current[ row.index ].block, onRestore: ( entry ) => onRestoreInner( entry, current[ row.index ].block ), onInsertBelow: ( entry ) => onRestoreInner( entry, current[ row.index ].block, 'below' ) } )
+							? el( InnerChanges, { old: row.item.block, cur: current[ row.at ].block, onRestore: ( entry ) => onRestoreInner( entry, current[ row.at ].block ), onInsertBelow: ( entry ) => onRestoreInner( entry, current[ row.at ].block, 'below' ) } )
 							: null,
 					actions:
 						'same' === row.status
@@ -930,9 +994,15 @@
 									Fragment,
 									null,
 									'changed' === row.status &&
-										el( Button, { variant: 'primary', onClick: () => onReplaceAt( row.item.block, row.index ) }, __( 'Replace current version', 'axle-block-restore' ) ),
-									'missing' === row.status && el( Button, { variant: 'primary', onClick: () => onInsertAt( row.item.block, row.index ) }, __( 'Restore it here', 'axle-block-restore' ) ),
-									el( Button, { variant: 'secondary', onClick: () => onInsertBelow( row.item.block, row.index ) }, __( 'Insert below as a copy', 'axle-block-restore' ) )
+										el( Button, { variant: position === firstActionable ? 'primary' : 'secondary', onClick: () => onReplaceAt( row.item.block, row.at ) }, __( 'Replace current version', 'axle-block-restore' ) ),
+									'missing' === row.status &&
+										el(
+											Button,
+											{ variant: position === firstActionable ? 'primary' : 'secondary', onClick: () => onInsertAt( row.item.block, matching.insertionIndex( paired.pairs, row.index, current.length ) ) },
+											__( 'Restore it here', 'axle-block-restore' )
+										),
+									// A copy goes next to the block it could replace, so only a block that is still there has one.
+									'changed' === row.status && el( Button, { variant: 'secondary', onClick: () => onInsertBelow( row.item.block, row.at ) }, __( 'Insert below as a copy', 'axle-block-restore' ) )
 							  ),
 				} )
 			)
@@ -1333,7 +1403,7 @@
 	 * @param {Object} props Loaded revisions and their state, the blocks of what is being edited, restore callbacks.
 	 * @return {Element} View.
 	 */
-	function RemovedBlocks( { revisions, loading, error, none, hasMore, loadMore, retry, noun, blocks, canInsertBelow, onPlace, onEnd, onBelow } ) {
+	function RemovedBlocks( { revisions, loading, error, none, hasMore, loadMore, retry, noun, blocks, recent, canInsertBelow, onPlace, onEnd, onBelow } ) {
 		const limit = useMemo( removedRevisions, [] );
 		const similar = useMemo( removedSimilarity, [] );
 		const looked = revisions.slice( 0, limit );
@@ -1372,34 +1442,92 @@
 			return map;
 		}, [ revisions ] );
 
+		// Blocks removed since the last save, or by it, that are not back. They come first, from the editor's own copy of the
+		// last save, so they show without revisions too, and the revision list below leaves them out.
+		const recentGroups = useMemo( () => {
+			const nowPrints = new Set( currentAll.map( ( item ) => item.print ) );
+			const listed = new Set();
+			return ( recent || [] )
+				.map( ( group ) =>
+					Object.assign( {}, group, {
+						entries: group.entries.filter( ( entry ) => {
+							const fresh = ! nowPrints.has( entry.print ) && ! listed.has( entry.print );
+							listed.add( entry.print );
+							return fresh;
+						} ),
+					} )
+				)
+				.filter( ( group ) => group.entries.length );
+		}, [ recent, currentAll ] );
+		const recentPrints = new Set( [].concat( ...recentGroups.map( ( group ) => group.entries.map( ( entry ) => entry.print ) ) ) );
+		const older = removed.filter( ( entry ) => ! recentPrints.has( entry.print ) );
+		// One primary action per view, as in core: the first block listed.
+		let primaryLeft = true;
+		const firstVariant = () => {
+			const variant = primaryLeft ? 'primary' : 'secondary';
+			primaryLeft = false;
+			return variant;
+		};
+
+		const recentView = recentGroups.map( ( group ) =>
+			el(
+				'div',
+				{ key: group.key, className: 'axle-block-restore-recent', role: 'group', 'aria-labelledby': 'axle-block-restore-recent-' + group.key },
+				el( 'h3', { id: 'axle-block-restore-recent-' + group.key, className: 'axle-block-restore-group-title' }, group.title ),
+				group.entries.map( ( entry ) =>
+					el( BlockCard, {
+						key: group.key + ':' + entry.path.join( '.' ) + ':' + entry.print.length,
+						item: entry,
+						// The sidebar said these were removed, so the card does too, whatever sits at their old place now.
+						status: { type: 'removed', label: __( 'Removed', 'axle-block-restore' ) },
+						meta: entry.path.length > 1 ? el( 'p', { className: 'axle-block-restore-card__meta' }, __( 'Was inside another block', 'axle-block-restore' ) ) : null,
+						actions: el(
+							Fragment,
+							null,
+							el( Button, { variant: firstVariant(), onClick: () => onPlace( entry, { all: group.items }, currentAll ) }, __( 'Put it back where it was', 'axle-block-restore' ) ),
+							canInsertBelow && el( Button, { variant: 'secondary', onClick: () => onBelow( entry ) }, __( 'Insert below the selected block', 'axle-block-restore' ) ),
+							el( Button, { variant: 'secondary', onClick: () => onEnd( entry ) }, __( 'Insert at the end', 'axle-block-restore' ) )
+						),
+					} )
+				)
+			)
+		);
+		const withRecent = ( rest ) => ( recentView.length ? el( Fragment, null, recentView, rest ) : rest );
+
 		if ( error ) {
-			return el( Notice, { status: 'error', isDismissible: false, actions: [ { label: __( 'Try again', 'axle-block-restore' ), onClick: retry } ] }, error );
+			return withRecent( el( Notice, { status: 'error', isDismissible: false, actions: [ { label: __( 'Try again', 'axle-block-restore' ), onClick: retry } ] }, error ) );
 		}
 		if ( none ) {
-			return el(
-				Notice,
-				{ status: 'info', isDismissible: false },
-				/* translators: %s: what is being edited, e.g. "template". */
-				sprintf( __( 'This %s still comes from the theme, so it has no revisions and nothing has been removed from it yet.', 'axle-block-restore' ), noun )
+			return withRecent(
+				el(
+					Notice,
+					{ status: 'info', isDismissible: false },
+					/* translators: %s: what is being edited, e.g. "template". */
+					sprintf( __( 'This %s still comes from the theme, so it has no revisions and nothing has been removed from it yet.', 'axle-block-restore' ), noun )
+				)
 			);
 		}
 		if ( loading && ! looked.length ) {
-			return el( 'p', { className: 'axle-block-restore-loading', role: 'status', 'aria-busy': 'true' }, el( Spinner ), ' ', __( 'Looking through revisions…', 'axle-block-restore' ) );
+			return withRecent( el( 'p', { className: 'axle-block-restore-loading', role: 'status', 'aria-busy': 'true' }, el( Spinner ), ' ', __( 'Looking through revisions…', 'axle-block-restore' ) ) );
 		}
 		if ( ! looked.length ) {
-			return el(
-				Notice,
-				{ status: 'info', isDismissible: false },
-				/* translators: %s: what is being edited, e.g. "post". */
-				sprintf( __( 'This %s has no revisions yet, so nothing can have been removed from it.', 'axle-block-restore' ), noun )
+			return withRecent(
+				el(
+					Notice,
+					{ status: 'info', isDismissible: false },
+					recentView.length
+						? __( 'There are no revisions yet to look further back in.', 'axle-block-restore' )
+						: /* translators: %s: what is being edited, e.g. "post". */
+						  sprintf( __( 'This %s has no revisions yet, so nothing can have been removed from it.', 'axle-block-restore' ), noun )
+				)
 			);
 		}
 
 		const summary =
 			sprintf(
 				/* translators: %d: number of removed blocks. */
-				_n( '%d removed block found.', '%d removed blocks found.', removed.length, 'axle-block-restore' ),
-				removed.length
+				_n( '%d removed block found.', '%d removed blocks found.', older.length, 'axle-block-restore' ),
+				older.length
 			) +
 			' ' +
 			sprintf(
@@ -1411,14 +1539,18 @@
 		return el(
 			Fragment,
 			null,
+			recentView,
+			recentView.length > 0 && el( 'h3', { className: 'axle-block-restore-group-title' }, __( 'In revisions', 'axle-block-restore' ) ),
 			el( 'p', { className: 'axle-block-restore-summary', role: 'status' }, summary, loading && el( Fragment, null, ' ', el( Spinner ) ) ),
-			! removed.length &&
+			! older.length &&
 				el(
 					Notice,
 					{ status: 'info', isDismissible: false },
-					__( 'No block from these revisions is missing from the post. Blocks that were only edited are not listed.', 'axle-block-restore' )
+					recentView.length
+						? __( 'Nothing else from these revisions is missing from the post.', 'axle-block-restore' )
+						: __( 'No block from these revisions is missing from the post. Blocks that were only edited are not listed.', 'axle-block-restore' )
 				),
-			removed.map( ( entry ) => {
+			older.map( ( entry ) => {
 				const revision = byId[ entry.revisionId ];
 				const author = revision && revision.axle_block_restore_author;
 				const older = entry.revisionIds.length - 1;
@@ -1449,7 +1581,7 @@
 					actions: el(
 						Fragment,
 						null,
-						el( Button, { variant: 'primary', onClick: () => onPlace( entry, revision, currentAll ) }, __( 'Put it back where it was', 'axle-block-restore' ) ),
+						el( Button, { variant: firstVariant(), onClick: () => onPlace( entry, revision, currentAll ) }, __( 'Put it back where it was', 'axle-block-restore' ) ),
 						canInsertBelow && el( Button, { variant: 'secondary', onClick: () => onBelow( entry ) }, __( 'Insert below the selected block', 'axle-block-restore' ) ),
 						el( Button, { variant: 'secondary', onClick: () => onEnd( entry ) }, __( 'Insert at the end', 'axle-block-restore' ) )
 					),
@@ -1670,7 +1802,7 @@
 										{ className: 'axle-block-restore-result__meta' },
 										post.type_label,
 										' · ',
-										post.status,
+										post.status_label || post.status,
 										' · ',
 										el( When, { value: post.modified, format } )
 									),
@@ -1697,12 +1829,23 @@
 				const postType = select( 'core' ).getPostType( entity.postType );
 				let target = null;
 
+				const editor = select( 'core/editor' );
+				// The post itself, not a template or part: when the editor shows the template around it, its blocks are inside Post Content.
+				const isPost = entity.postType === editor.getCurrentPostType() && String( entity.id ) === String( editor.getCurrentPostId() ) && -1 === [ 'wp_template', 'wp_template_part' ].indexOf( entity.postType );
+				const contentRoot = isPost ? postContentRoot( select ) : undefined;
+
 				if ( clientId && blockEditor.getBlock( clientId ) ) {
 					const parents = blockEditor.getBlockParents( clientId );
 					const names = parents.map( ( id ) => blockEditor.getBlockName( id ) );
-					// Paths count from the root of the entity the block belongs to: below its template part, if it is in one.
+					// Paths count from the root of the entity the block belongs to: below its template part, or below Post Content.
 					const partAt = names.lastIndexOf( 'core/template-part' );
-					const base = 'wp_template_part' === entity.postType && partAt !== -1 ? parents.slice( partAt + 1 ) : parents;
+					const contentAt = contentRoot ? parents.indexOf( contentRoot ) : -1;
+					let base = parents;
+					if ( 'wp_template_part' === entity.postType && partAt !== -1 ) {
+						base = parents.slice( partAt + 1 );
+					} else if ( contentAt !== -1 ) {
+						base = parents.slice( contentAt + 1 );
+					}
 					target = Object.assign( describe( blockEditor.getBlock( clientId ) ), {
 						path: base.concat( clientId ).map( ( id ) => blockEditor.getBlockIndex( id ) ),
 						rootClientId: blockEditor.getBlockRootClientId( clientId ),
@@ -1710,10 +1853,10 @@
 					} );
 				}
 
-				// Blocks of the entity: inside the template part for a block that lives in one, else the whole editor.
-				let blocks = blockEditor.getBlocks();
-				let rootId;
-				if ( clientId && 'wp_template_part' === entity.postType && entity.postType !== select( 'core/editor' ).getCurrentPostType() ) {
+				// Blocks of the entity: inside the template part for a block that lives in one, inside Post Content when the editor shows the template around the post, else the whole editor.
+				let blocks = blockEditor.getBlocks( contentRoot );
+				let rootId = contentRoot;
+				if ( clientId && 'wp_template_part' === entity.postType && entity.postType !== editor.getCurrentPostType() ) {
 					const holderId = blockEditor
 						.getBlockParents( clientId, true )
 						.find( ( id ) => 'core/template-part' === blockEditor.getBlockName( id ) );
@@ -1726,6 +1869,7 @@
 				const record = isTemplate ? select( 'core' ).getEntityRecord( 'postType', entity.postType, entity.id ) : null;
 
 				return {
+					isPost,
 					post: {
 						fromTheme: !! record && ! record.wp_id,
 						postType: entity.postType,
@@ -1743,8 +1887,12 @@
 			[ clientId ]
 		);
 
-		const { replaceBlock, insertBlocks } = useDispatch( 'core/block-editor' );
+		const registry = wp.data.useRegistry();
+		const { replaceBlock, insertBlocks, removeBlock, updateBlockAttributes, replaceInnerBlocks } = useDispatch( 'core/block-editor' );
 		const { createSuccessNotice, createErrorNotice, removeNotice } = useDispatch( 'core/notices' );
+		const [ refused, setRefused ] = useState( null );
+		const refusedRef = useRef();
+		const matchSettings = useMemo( historySettings, [] );
 		const { revisions, loading, error, none, hasMore, loadMore, retry } = useRevisions( data.post );
 		const autosaves = useAutosaves( data.post );
 		// Unsaved work of other people comes first, then every saved revision. Only the "By revision" view lists the autosaves.
@@ -1789,6 +1937,21 @@
 		}, [] ); // eslint-disable-line react-hooks/exhaustive-deps
 
 		const current = useMemo( () => data.blocks.map( describe ), [ data.blocks ] );
+		const since = useSinceSave();
+		// Blocks removed since the last save, and by it, from the editor's own copy of the post.
+		const recent = useMemo( () => {
+			const groups = [];
+			if ( ! data.isPost ) {
+				return groups;
+			}
+			if ( since.removed.length ) {
+				groups.push( { key: 'since', title: __( 'Removed since the last save', 'axle-block-restore' ), entries: since.removed, items: since.items } );
+			}
+			if ( since.lastSave ) {
+				groups.push( { key: 'last', title: __( 'Removed by your last save', 'axle-block-restore' ), entries: since.lastSave.removed, items: since.lastSave.items } );
+			}
+			return groups;
+		}, [ since, data.isPost ] );
 		// The selected block counts as a place to insert below only when it belongs to what is being edited.
 		const below = useMemo( () => {
 			const found = data.selectedId ? matching.flatten( data.blocks ).find( ( item ) => item.block.clientId === data.selectedId ) : null;
@@ -1796,14 +1959,22 @@
 		}, [ data.blocks, data.selectedId ] );
 		const target = data.target;
 
-		// Differences per revision, against the editor as it is now.
+		// Differences per revision, against the editor as it is now: its blocks that differ or are gone, and blocks added since.
 		const differences = useMemo( () => {
 			const result = {};
 			listed.forEach( ( revision ) => {
-				result[ revision.id ] = matching.classify( revision.top, current ).filter( ( status ) => 'same' !== status ).length + Math.max( 0, current.length - revision.top.length );
+				const paired = matching.pairBlocks( revision.top, current, matchSettings );
+				result[ revision.id ] = paired.pairs.filter( ( pair ) => 'same' !== pair.status ).length + paired.unmatched.length;
 			} );
 			return result;
-		}, [ listed, current ] );
+		}, [ listed, current, matchSettings ] );
+
+		// A refused restore is said at the top of the window, so bring it into view.
+		useEffect( () => {
+			if ( refused && refusedRef.current && refusedRef.current.scrollIntoView ) {
+				refusedRef.current.scrollIntoView( { block: 'nearest' } );
+			}
+		}, [ refused ] );
 
 		useEffect( () => {
 			if ( null === selectedId && revisions.length ) {
@@ -1851,8 +2022,81 @@
 		};
 
 		const selected = revisionsById[ selectedId ];
-		const done = ( mode, block, revisionId, extra ) => {
+		const reader = () => wp.data.select( 'core/block-editor' );
+
+		// Says the editor refused a restore, and keeps the window open. Nothing was changed.
+		const refuse = ( mode, offerPartial ) => {
+			const partial = offerPartial && restoreModes().length > 1;
+
+			/**
+			 * Filters the message shown when the editor refuses a restore: the place is locked by a template, or it only takes some kinds of blocks.
+			 *
+			 * @param {string} message Default says nothing changed and why, and for one block that restoring only its content or styling still works.
+			 * @param {string} mode    What was tried, as in the `axleBlockRestore.restored` action.
+			 */
+			const message = applyFilters(
+				'axleBlockRestore.refusedMessage',
+				partial
+					? __( 'Nothing changed. WordPress did not allow this block here: this part is locked, or it only takes some kinds of blocks. Restoring only the content or only the styling still works here.', 'axle-block-restore' )
+					: __( 'Nothing changed. WordPress did not allow this block here: this part is locked, or it only takes some kinds of blocks.', 'axle-block-restore' ),
+				mode
+			);
+			setRefused( message );
+			speak( message, 'assertive' );
+		};
+
+		// Puts a block in as a new one. False when the editor refused it.
+		const insertCopy = ( copy, index, rootClientId ) => {
+			insertBlocks( [ copy ], index, rootClientId );
+			return inEditor( copy.clientId );
+		};
+
+		// Puts a block in the place of another one. False when the editor refused it.
+		const replaceWith = ( id, copy ) => {
+			replaceBlock( id, copy );
+			return inEditor( copy.clientId );
+		};
+
+		// Changes a block where it is: its attributes, and its inner blocks when asked. A lock allows this, and it is one undo step.
+		const changeInPlace = ( id, next, withInner ) => {
+			const now = reader().getBlock( id );
+			const run = registry.batch ? ( fn ) => registry.batch( fn ) : ( fn ) => fn();
+			run( () => {
+				updateBlockAttributes( id, attributesFor( now.attributes, next.attributes ) );
+				if ( withInner ) {
+					replaceInnerBlocks( id, next.innerBlocks || [] );
+				}
+			} );
+		};
+
+		// What the Undo of each kind of restore does. Each one only touches the block the restore put in.
+		const takeOut = ( copy ) => () => {
+			if ( inEditor( copy.clientId ) ) {
+				removeBlock( copy.clientId, false );
+			}
+		};
+		const putBackOriginal = ( copy, original ) => () => {
+			if ( inEditor( copy.clientId ) ) {
+				replaceBlock( copy.clientId, original );
+			}
+		};
+		const changeBack = ( id, original ) => () => {
+			if ( inEditor( id ) ) {
+				changeInPlace( id, original, true );
+			}
+		};
+
+		const done = ( mode, block, revisionId, extra, revert ) => {
 			const copied = [ 'insert-after', 'insert-below', 'inner-insert-below' ].indexOf( mode ) !== -1;
+			const noticeId = copied ? RESTORE_NOTICES[ 0 ] : RESTORE_NOTICES[ 1 ];
+			const undo = {
+				label: __( 'Undo', 'axle-block-restore' ),
+				onClick: () => {
+					stopWatching();
+					removeNotice( noticeId );
+					revert();
+				},
+			};
 
 			/**
 			 * Filters the message shown after a block is restored or inserted.
@@ -1861,26 +2105,22 @@
 			 * @param {string} mode    What happened, as in the `axleBlockRestore.restored` action.
 			 */
 			const message = applyFilters( 'axleBlockRestore.restoredMessage', copied ? __( 'Block inserted below as a copy.', 'axle-block-restore' ) : __( 'Block restored.', 'axle-block-restore' ), mode );
+			// One restore notice at a time: the Undo of an older one would be about another restore.
+			stopWatching();
+			RESTORE_NOTICES.forEach( ( id ) => removeNotice( id ) );
 			if ( copied ) {
 				// A copy sits next to the block it could replace, so the notice offers Compare as well as Undo.
-				// A snackbar holds one action only, so this one is the editor's own notice. One at a time.
+				// A snackbar holds one action only, so this one is the editor's own notice.
 				createSuccessNotice( message, {
-					id: 'axle-block-restore-copy',
+					id: noticeId,
 					isDismissible: true,
-					actions: [
-						{
-							label: __( 'Undo', 'axle-block-restore' ),
-							onClick: () => {
-								undoLast();
-								removeNotice( 'axle-block-restore-copy' );
-							},
-						},
-						{ label: __( 'Compare', 'axle-block-restore' ), onClick: () => scrollToBlock( block.clientId ) },
-					],
+					actions: [ undo, { label: __( 'Compare', 'axle-block-restore' ), onClick: () => scrollToBlock( block.clientId ) } ],
 				} );
 			} else {
-				createSuccessNotice( message, { type: 'snackbar', actions: [ { label: __( 'Undo', 'axle-block-restore' ), onClick: undoLast } ] } );
+				createSuccessNotice( message, { id: noticeId, type: 'snackbar', actions: [ undo ] } );
 			}
+			// Once the restored block is edited or gone, Undo would take back more than the restore, so the notice goes.
+			watchRestored( noticeId, block.clientId );
 
 			/**
 			 * Fires after a block is restored from a revision.
@@ -1904,22 +2144,31 @@
 				const counterpart = matching.blockAt( root, entry.curPath );
 				if ( counterpart && 'below' === how ) {
 					// Next to the block it would replace, so the two can be compared.
-					const reader = wp.data.select( 'core/block-editor' );
 					const copy = freshCopy( entry.oldBlock );
-					insertBlocks( [ copy ], reader.getBlockIndex( counterpart.clientId ) + 1, reader.getBlockRootClientId( counterpart.clientId ) || undefined );
-					done( 'inner-insert-below', copy );
+					if ( ! insertCopy( copy, reader().getBlockIndex( counterpart.clientId ) + 1, reader().getBlockRootClientId( counterpart.clientId ) || undefined ) ) {
+						refuse( 'inner-insert-below' );
+						return;
+					}
+					done( 'inner-insert-below', copy, undefined, undefined, takeOut( copy ) );
 				} else if ( counterpart ) {
+					const original = reader().getBlock( counterpart.clientId );
 					const copy = freshCopy( entry.oldBlock, counterpart.clientId );
-					replaceBlock( counterpart.clientId, copy );
-					done( 'inner-replace', copy );
+					if ( ! replaceWith( counterpart.clientId, copy ) ) {
+						refuse( 'inner-replace' );
+						return;
+					}
+					done( 'inner-replace', copy, undefined, undefined, putBackOriginal( copy, original ) );
 				}
 				return;
 			}
 			const parent = matching.blockAt( root, entry.parentPath );
 			if ( parent ) {
 				const copy = freshCopy( entry.oldBlock );
-				insertBlocks( [ copy ], Math.min( entry.index, parent.innerBlocks.length ), parent.clientId );
-				done( 'inner-insert', copy );
+				if ( ! insertCopy( copy, Math.min( entry.index, parent.innerBlocks.length ), parent.clientId ) ) {
+					refuse( 'inner-insert' );
+					return;
+				}
+				done( 'inner-insert', copy, undefined, undefined, takeOut( copy ) );
 			}
 		};
 
@@ -1935,12 +2184,14 @@
 				rootClientId = parent ? parent.clientId : data.rootId;
 				index = Math.min( where.index, parent ? parent.innerBlocks.length : data.blocks.length );
 			} else if ( 'below' === how && below ) {
-				const reader = wp.data.select( 'core/block-editor' );
-				rootClientId = reader.getBlockRootClientId( below.clientId ) || data.rootId;
-				index = reader.getBlockIndex( below.clientId ) + 1;
+				rootClientId = reader().getBlockRootClientId( below.clientId ) || data.rootId;
+				index = reader().getBlockIndex( below.clientId ) + 1;
 			}
-			insertBlocks( [ copy ], index, rootClientId );
-			done( 'removed-' + how, copy, entry.revisionId );
+			if ( ! insertCopy( copy, index, rootClientId ) ) {
+				refuse( 'removed-' + how );
+				return;
+			}
+			done( 'removed-' + how, copy, entry.revisionId, undefined, takeOut( copy ) );
 		};
 
 		// Copies a block from another post: below the selected block, or at the end. One insert, so one undo step.
@@ -1950,12 +2201,14 @@
 			let index = data.blocks.length;
 
 			if ( 'below' === how && below ) {
-				const reader = wp.data.select( 'core/block-editor' );
-				rootClientId = reader.getBlockRootClientId( below.clientId ) || data.rootId;
-				index = reader.getBlockIndex( below.clientId ) + 1;
+				rootClientId = reader().getBlockRootClientId( below.clientId ) || data.rootId;
+				index = reader().getBlockIndex( below.clientId ) + 1;
 			}
-			insertBlocks( [ copy ], index, rootClientId );
-			done( 'other-post-' + how, copy, version.id, { sourcePostId: source.id, sourcePostType: source.type } );
+			if ( ! insertCopy( copy, index, rootClientId ) ) {
+				refuse( 'other-post-' + how );
+				return;
+			}
+			done( 'other-post-' + how, copy, version.id, { sourcePostId: source.id, sourcePostType: source.type }, takeOut( copy ) );
 		};
 
 		// Arrow keys, Home and End move both the selection and the focus (roving tabindex).
@@ -1985,17 +2238,31 @@
 		};
 
 		// Replaces the selected block, all of it or only its content or styling.
+		// Content only and styling only change the block where it is, so they also work where a template is locked.
 		const restoreBlock = ( mode, block ) => {
+			const original = reader().getBlock( clientId );
 			const copy = freshCopy( block, clientId );
-			replaceBlock( clientId, copy );
-			done( mode, copy );
+			if ( 'replace' !== mode ) {
+				const innerNow = JSON.stringify( ( original.innerBlocks || [] ).map( matching.signature ) );
+				changeInPlace( clientId, copy, 'content' === mode && innerNow !== JSON.stringify( ( copy.innerBlocks || [] ).map( matching.signature ) ) );
+				done( mode, reader().getBlock( clientId ), undefined, undefined, changeBack( clientId, original ) );
+				return;
+			}
+			if ( ! replaceWith( clientId, copy ) ) {
+				refuse( mode, true );
+				return;
+			}
+			done( mode, copy, undefined, undefined, putBackOriginal( copy, original ) );
 		};
 
 		// Puts a version next to the selected block instead of over it.
 		const insertBelowBlock = ( block ) => {
 			const copy = freshCopy( block );
-			insertBlocks( [ copy ], target.index + 1, target.rootClientId );
-			done( 'insert-after', copy );
+			if ( ! insertCopy( copy, target.index + 1, target.rootClientId ) ) {
+				refuse( 'insert-after', true );
+				return;
+			}
+			done( 'insert-after', copy, undefined, undefined, takeOut( copy ) );
 		};
 
 		// Copies a version's markup, to paste into this post or another one.
@@ -2048,22 +2315,34 @@
 				key: selected.id + ':' + focusText,
 				revision: selected,
 				current,
+				settings: matchSettings,
 				query: focusText,
 				focusText,
 				onReplaceAt: ( block, index ) => {
-					const copy = freshCopy( block, data.blocks[ index ].clientId );
-					replaceBlock( data.blocks[ index ].clientId, copy );
-					done( 'replace-at', copy );
+					const id = data.blocks[ index ].clientId;
+					const original = reader().getBlock( id );
+					const copy = freshCopy( block, id );
+					if ( ! replaceWith( id, copy ) ) {
+						refuse( 'replace-at' );
+						return;
+					}
+					done( 'replace-at', copy, undefined, undefined, putBackOriginal( copy, original ) );
 				},
 				onInsertAt: ( block, index ) => {
 					const copy = freshCopy( block );
-					insertBlocks( [ copy ], Math.min( index, data.blocks.length ), data.rootId );
-					done( 'insert-at', copy );
+					if ( ! insertCopy( copy, Math.min( index, data.blocks.length ), data.rootId ) ) {
+						refuse( 'insert-at' );
+						return;
+					}
+					done( 'insert-at', copy, undefined, undefined, takeOut( copy ) );
 				},
 				onInsertBelow: ( block, index ) => {
 					const copy = freshCopy( block );
-					insertBlocks( [ copy ], Math.min( index + 1, data.blocks.length ), data.rootId );
-					done( 'insert-below', copy );
+					if ( ! insertCopy( copy, Math.min( index + 1, data.blocks.length ), data.rootId ) ) {
+						refuse( 'insert-below' );
+						return;
+					}
+					done( 'insert-below', copy, undefined, undefined, takeOut( copy ) );
 				},
 				onRestoreInner: restoreInner,
 			} );
@@ -2145,6 +2424,7 @@
 			retry,
 			noun: data.post.noun,
 			blocks: data.blocks,
+			recent,
 			canInsertBelow: !! below,
 			onPlace: ( entry, revision, all ) => putBack( 'place', entry, revision, all ),
 			onEnd: ( entry ) => putBack( 'end', entry ),
@@ -2159,6 +2439,12 @@
 				size: 'large',
 				className: 'axle-block-restore-modal',
 			},
+			refused &&
+				el(
+					'div',
+					{ ref: refusedRef },
+					el( Notice, { status: 'error', onRemove: () => setRefused( null ), className: 'axle-block-restore-refused' }, refused )
+				),
 			linkMissing &&
 				el(
 					Notice,
@@ -2328,7 +2614,199 @@
 			.catch( () => result( null ) );
 	}
 
+	/**
+	 * The block that holds the post's own blocks when the editor shows the template around them, or undefined.
+	 *
+	 * @return {string|undefined} Client ID of the Post Content block.
+	 */
+	function postContentRoot( select ) {
+		const reader = ( select || wp.data.select )( 'core/block-editor' );
+		const found = reader.getBlocksByName ? reader.getBlocksByName( 'core/post-content' ) : [];
+		return found && found.length ? found[ 0 ] : undefined;
+	}
+
+	/**
+	 * Blocks with text that are gone since the last save, worked out in the background while someone edits the post.
+	 *
+	 * The last save is the post as it was when the editor opened, or after the last save someone asked for, read from
+	 * the editor's copy of the saved post, so it works with no revisions too. An autosave does not move it: a draft's
+	 * autosave writes the post itself, and a removal must not slip through that way. A block counts when nothing like
+	 * it is left in the post (the same matching as the Removed blocks view) and it has at least a few words or an
+	 * anchor. Only the post editor uses this.
+	 */
+	const sinceSave = ( function () {
+		const listeners = new Set();
+		const described = new WeakMap();
+		let started = false;
+		let state = { removed: [], items: [], lastSave: null, saveCount: 0 };
+		let baseline = null;
+		let saved = { raw: null, items: [] };
+		let seen = {};
+		let saving = false;
+		let beforeSave = null;
+		let timer = 0;
+
+		// A block's description is kept as long as the block object lives, so unchanged blocks are not printed again.
+		const describeOnce = ( block ) => {
+			let found = described.get( block );
+			if ( ! found ) {
+				found = describe( block );
+				described.set( block, found );
+			}
+			return found;
+		};
+
+		const emit = ( next ) => {
+			state = Object.assign( {}, state, next );
+			listeners.forEach( ( listener ) => listener( state ) );
+		};
+
+		// The saved content of the post, as the editor has it.
+		const savedRaw = () => {
+			const post = wp.data.select( 'core/editor' ).getCurrentPost() || {};
+			return 'string' === typeof post.content ? post.content : ( post.content && post.content.raw ) || '';
+		};
+
+		// The post as it was last saved, parsed once per save.
+		const savedItems = () => {
+			const raw = null === baseline ? savedRaw() : baseline;
+			if ( raw !== saved.raw ) {
+				saved = { raw, items: matching.flatten( parse( raw ) ).map( ( item ) => Object.assign( describe( item.block ), { path: item.path } ) ) };
+			}
+			return saved.items;
+		};
+
+		const minWords = () => {
+			/**
+			 * Filters how many words a removed block needs before it counts as removed since the last save. A block with an anchor always counts.
+			 *
+			 * @param {number} words Default 5.
+			 */
+			return Math.max( 1, parseInt( applyFilters( 'axleBlockRestore.sinceSaveMinWords', 5 ), 10 ) || 5 );
+		};
+
+		const hasAnchor = ( block ) => anchorKeysFor( block.name ).some( ( key ) => 'string' === typeof block.attributes[ key ] && '' !== block.attributes[ key ] );
+
+		// Blocks of the last save with text that have nothing like them in the editor now.
+		const compute = () => {
+			const editor = wp.data.select( 'core/editor' );
+			// Nothing changed since the last save: nothing can be gone. (A draft's autosave saves the post, so check that too.)
+			if ( ! editor.isEditedPostDirty() && ( null === baseline || savedRaw() === baseline ) ) {
+				return [];
+			}
+			const now = matching.flatten( wp.data.select( 'core/block-editor' ).getBlocks( postContentRoot() ) ).map( ( item ) => Object.assign( {}, describeOnce( item.block ), { path: item.path } ) );
+			const least = minWords();
+			const found = matching
+				.removedBlocks( [ { id: 'last-save', items: savedItems() } ], now, { similarity: removedSimilarity() } )
+				.filter( ( entry ) => matching.wordCount( entry.text ) >= least || hasAnchor( entry.block ) );
+
+			/**
+			 * Filters the blocks counted as removed since the last save.
+			 *
+			 * @param {Object[]} entries Each has name, title, text, path (in the last save), block and rewritten.
+			 * @param {Object}   details `postId` of the post.
+			 */
+			const filtered = applyFilters( 'axleBlockRestore.sinceSaveBlocks', found, { postId: editor.getCurrentPostId() } );
+			return Array.isArray( filtered ) ? filtered : found;
+		};
+
+		// A save that drops a few lines is normal editing. One that drops a whole section, or a block other pages link to, gets a notice.
+		const worthNotice = ( entries ) => {
+			const words = entries.reduce( ( total, entry ) => total + matching.wordCount( entry.text ), 0 );
+
+			/**
+			 * Filters whether a save that removed blocks with text shows a notice offering to put them back.
+			 *
+			 * @param {boolean}  show    Default true when the save removed 3 or more such blocks, 100 or more words, or a block with an anchor.
+			 * @param {Object[]} entries The removed blocks: name, title, text, path and block.
+			 */
+			return !! applyFilters( 'axleBlockRestore.removedOnSaveNotice', entries.length >= 3 || words >= 100 || entries.some( ( entry ) => hasAnchor( entry.block ) ), entries );
+		};
+
+		const sameList = ( a, b ) => a.length === b.length && a.every( ( entry, index ) => entry.print === b[ index ].print );
+
+		const update = () => {
+			timer = 0;
+			const removed = compute();
+			if ( ! sameList( removed, state.removed ) ) {
+				emit( { removed, items: saved.items } );
+			}
+		};
+
+		const tick = () => {
+			const editor = wp.data.select( 'core/editor' );
+			const nowSaving = editor.isSavingPost() && ! editor.isAutosavingPost();
+			if ( null === baseline && editor.getCurrentPostId() ) {
+				baseline = savedRaw();
+			}
+
+			// The save sends what the editor holds now, so note what it leaves out, against the save before it.
+			if ( nowSaving && ! saving ) {
+				window.clearTimeout( timer );
+				timer = 0;
+				beforeSave = { removed: compute(), items: savedItems() };
+			}
+			if ( ! nowSaving && saving ) {
+				const succeeded = editor.didPostSaveRequestSucceed();
+				const before = beforeSave;
+				beforeSave = null;
+				if ( succeeded ) {
+					baseline = savedRaw();
+				}
+				if ( succeeded && before ) {
+					emit( { removed: [], items: [], lastSave: before.removed.length ? Object.assign( before, { notice: worthNotice( before.removed ) } ) : null, saveCount: state.saveCount + 1 } );
+				}
+			}
+			saving = nowSaving;
+
+			// Work it out again a moment after the blocks, the saved post or the unsaved state change.
+			const next = { blocks: wp.data.select( 'core/block-editor' ).getBlocks( postContentRoot() ), post: editor.getCurrentPost(), dirty: editor.isEditedPostDirty() };
+			if ( next.blocks !== seen.blocks || next.post !== seen.post || next.dirty !== seen.dirty ) {
+				seen = next;
+				if ( ! saving ) {
+					window.clearTimeout( timer );
+					timer = window.setTimeout( update, 800 );
+				}
+			}
+		};
+
+		return {
+			/**
+			 * Starts watching the editor. Only the first call does anything.
+			 */
+			start() {
+				if ( started ) {
+					return;
+				}
+				started = true;
+				wp.data.subscribe( tick );
+				tick();
+			},
+			get: () => state,
+			subscribe( listener ) {
+				listeners.add( listener );
+				return () => listeners.delete( listener );
+			},
+		};
+	} )();
+
+	/**
+	 * What was removed since the last save, kept current.
+	 *
+	 * @return {{removed: Object[], items: Object[], lastSave: (Object|null), saveCount: number}} Removed blocks now, the last save they are measured against, and what the last save itself removed.
+	 */
+	function useSinceSave() {
+		const [ value, setValue ] = useState( sinceSave.get );
+		useEffect( () => {
+			setValue( sinceSave.get() );
+			return sinceSave.subscribe( setValue );
+		}, [] );
+		return value;
+	}
+
 	window.axleBlockRestore = window.axleBlockRestore || {};
+	window.axleBlockRestore.sinceSave = sinceSave;
+	window.axleBlockRestore.useSinceSave = useSinceSave;
 	window.axleBlockRestore.RestoreModal = RestoreModal;
 	window.axleBlockRestore.resolveDeepLink = resolveDeepLink;
 	window.axleBlockRestore.resolveEntity = resolveEntity;
