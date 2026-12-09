@@ -7,7 +7,9 @@
 
 namespace AryanX\Axle\BlockRestore;
 
+use AryanX\Axle\BlockRestore\Cli\Command;
 use AryanX\Axle\BlockRestore\Editor\Assets;
+use AryanX\Axle\BlockRestore\Health\Revisions;
 use AryanX\Axle\BlockRestore\Rest\PostSearch;
 use AryanX\Axle\BlockRestore\Rest\RevisionAuthor;
 use AryanX\Axle\BlockRestore\Rest\RevisionContent;
@@ -33,9 +35,13 @@ final class Plugin {
 		if ( null === self::$instance ) {
 			self::$instance = new self();
 
-			$services = array( new Assets(), new RevisionAuthor(), new RevisionContent(), new PostSearch(), new Abilities() );
+			$services = array( new Assets(), new RevisionAuthor(), new RevisionContent(), new PostSearch(), new Autosaves(), new DeepLink(), new Abilities(), new Revisions() );
 			foreach ( $services as $service ) {
 				$service->register();
+			}
+
+			if ( defined( 'WP_CLI' ) && WP_CLI ) {
+				\WP_CLI::add_command( 'axle-block-restore', new Command( new BlockRevisions() ) );
 			}
 		}
 	}
@@ -99,6 +105,24 @@ final class Plugin {
 				}
 			)
 		);
+	}
+
+	/**
+	 * Whether the abilities and the REST routes may work on a post type.
+	 *
+	 * The Site Editor's own types (templates, template parts, synced patterns) follow
+	 * `axle_block_restore_site_editor_post_types`, so taking one out of that list
+	 * takes it out of the abilities too, not only out of the Site Editor.
+	 *
+	 * @param string $post_type Post type.
+	 * @return bool
+	 */
+	public static function is_enabled( string $post_type ): bool {
+		if ( ! in_array( $post_type, self::post_types(), true ) ) {
+			return false;
+		}
+
+		return ! in_array( $post_type, array( 'wp_template', 'wp_template_part', 'wp_block' ), true ) || in_array( $post_type, self::site_editor_post_types(), true );
 	}
 
 	/**

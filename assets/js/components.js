@@ -17,6 +17,7 @@
 	const { addQueryArgs } = wp.url;
 	const { dateI18n, getSettings: getDateSettings, humanTimeDiff } = wp.date;
 	const { applyFilters, doAction } = wp.hooks;
+	const speak = ( message ) => ( wp.a11y && wp.a11y.speak ? wp.a11y.speak( message ) : undefined );
 
 	/**
 	 * Revisions loaded at a time. Read when the window opens, so filters added by
@@ -81,7 +82,37 @@
 		const filtered = applyFilters( 'axleBlockRestore.copyPostTypes', types );
 		return Array.isArray( filtered ) ? filtered.filter( ( type ) => types.indexOf( type ) !== -1 ) : types;
 	}
+
+	/**
+	 * Revisions the block history looks through before it asks to look further. Read when the window opens.
+	 *
+	 * @return {number} Between 1 and 1000.
+	 */
+	function historyRevisions() {
+		/**
+		 * Filters how many revisions the block history looks through before it offers to look further back.
+		 *
+		 * @param {number} count Default 200. Limited to 1 to 1000.
+		 */
+		return Math.min( 1000, Math.max( 1, parseInt( applyFilters( 'axleBlockRestore.historyRevisions', 200 ), 10 ) || 200 ) );
+	}
+
+	/**
+	 * How alike two versions of a block must be for the history to count them as one block.
+	 *
+	 * @return {{similarity: number, positionSimilarity: number}} Thresholds from 0 to 1.
+	 */
+	function historySettings() {
+		/**
+		 * Filters how alike two versions of a block must be for the block history to follow it from one revision to the next.
+		 *
+		 * @param {{similarity: number, positionSimilarity: number}} settings `similarity`: the share of words two versions share (default 0.5). `positionSimilarity`: the share needed when the block sits at the same place and is the same type (default 0.2).
+		 */
+		const settings = applyFilters( 'axleBlockRestore.historySimilarity', { similarity: 0.5, positionSimilarity: 0.2 } );
+		return settings && 'object' === typeof settings ? settings : {};
+	}
 	const MAX_CANDIDATES = 6;
+	const MAX_HISTORY_ENTRIES = 20;
 	const MAX_SOURCE_BLOCKS = 30;
 
 	// Blocks whose inner blocks are not part of their own entity (a template part is a document of its own), so they are never compared.
@@ -102,7 +133,7 @@
 	function Tone( { tone, state, children } ) {
 		return el(
 			'span',
-			{ className: 'components-badge is-' + INTENTS[ tone ] + ' abr-badge abr-badge--' + state },
+			{ className: 'components-badge is-' + INTENTS[ tone ] + ' axle-block-restore-badge axle-block-restore-badge--' + state },
 			el( 'span', { className: 'components-badge__flex-wrapper' }, el( 'span', { className: 'components-badge__content' }, children ) )
 		);
 	}
@@ -112,15 +143,15 @@
 	 *
 	 * @type {Object<string, string>}
 	 */
-	const STATE_TONES = { same: 'good', changed: 'warning', missing: 'error', match: 'info', found: 'info', added: 'good', removed: 'error' };
+	const STATE_TONES = { same: 'good', changed: 'warning', missing: 'error', match: 'info', found: 'info', added: 'good', removed: 'error', edited: 'info', first: 'neutral', readded: 'good', current: 'warning' };
 
 	/**
 	 * Settings of the plugin, printed by PHP.
 	 *
-	 * @return {{postTypes: string[]}} Post types the current user can restore blocks in.
+	 * @return {{postTypes: string[], canSeeAutosaves: boolean, userId: number}} Post types the current user can restore blocks in, whether the user may see other people's autosaves, and who the user is.
 	 */
 	function config() {
-		return ( window.axleBlockRestore && window.axleBlockRestore.config ) || { postTypes: [] };
+		return ( window.axleBlockRestore && window.axleBlockRestore.config ) || { postTypes: [], canSeeAutosaves: false, userId: 0 };
 	}
 
 	/**
@@ -166,6 +197,111 @@
 	 */
 	function isSupported( entity ) {
 		return !! entity.postType && config().postTypes.indexOf( entity.postType ) !== -1;
+	}
+
+	/**
+	 * Attribute names of a block type that hold an HTML id: the anchor, and any attribute that is saved as the `id` of the markup.
+	 *
+	 * @param {string} blockName Block type name.
+	 * @return {string[]} Attribute names.
+	 */
+	function anchorKeysFor( blockName ) {
+		const type = getBlockType( blockName );
+		const schema = ( type && type.attributes ) || {};
+		const keys = [ 'anchor' ];
+
+		Object.keys( schema ).forEach( ( name ) => {
+			if ( schema[ name ] && 'attribute' === schema[ name ].source && 'id' === schema[ name ].attribute && -1 === keys.indexOf( name ) ) {
+				keys.push( name );
+			}
+		} );
+
+		return keys;
+	}
+
+	/**
+	 * A copy of a block that is safe to put in the post: new client IDs, and no anchor the post already uses.
+	 *
+	 * An anchor that is taken gets "-copy" added (then "-copy-2"). When the copy
+	 * replaces a block, that block's own anchors count as free, and its Note
+	 * thread (`metadata.noteId`) stays on the new block. Any other copy loses the
+	 * Note link, as it would otherwise point at the original's thread.
+	 *
+	 * @param {Object}  block      Block from a revision, another post or the removed list.
+	 * @param {string} [replacing] Client ID of the block the copy takes the place of.
+	 * @return {Object} Block to insert.
+	 */
+	function freshCopy( block, replacing ) {
+		let copy = cloneBlock( matching.withoutNoteIds( block ) );
+
+		// A copy never shares the Note thread of the block it came from. A block that replaces another one keeps that block's thread.
+		const kept = replacing ? wp.data.select( 'core/block-editor' ).getBlock( replacing ) : null;
+		const keptNote = kept && kept.attributes && kept.attributes.metadata ? kept.attributes.metadata.noteId : undefined;
+		if ( undefined !== keptNote ) {
+			copy = Object.assign( {}, copy, { attributes: Object.assign( {}, copy.attributes, { metadata: Object.assign( {}, copy.attributes.metadata, { noteId: keptNote } ) } ) } );
+		}
+
+		/**
+		 * Filters whether a block put into the post from an old version gets unique anchors.
+		 *
+		 * When true, an anchor that another block in the post already uses is changed on the copy, so the post
+		 * never ends up with two elements with the same id.
+		 *
+		 * @param {boolean} unique Default true.
+		 * @param {Object}  block  The block being inserted.
+		 */
+		if ( ! applyFilters( 'axleBlockRestore.uniqueAnchors', true, copy ) ) {
+			return copy;
+		}
+
+		const reader = wp.data.select( 'core/block-editor' );
+		const taken = matching.collectAnchors( reader.getBlocks(), anchorKeysFor );
+		const replaced = replacing ? reader.getBlock( replacing ) : null;
+		if ( replaced ) {
+			matching.collectAnchors( [ replaced ], anchorKeysFor ).forEach( ( id ) => taken.delete( id ) );
+		}
+
+		return matching.uniqueAnchors( copy, taken, anchorKeysFor );
+	}
+
+	/**
+	 * Selects a block and scrolls the canvas to it, for the "Compare" button of the restore notice.
+	 *
+	 * @param {string} clientId Block client ID.
+	 */
+	function scrollToBlock( clientId ) {
+		wp.data.dispatch( 'core/block-editor' ).selectBlock( clientId );
+		window.setTimeout( () => {
+			const frame = document.querySelector( 'iframe[name="editor-canvas"]' );
+			const doc = frame && frame.contentDocument ? frame.contentDocument : document;
+			const node = doc.getElementById( 'block-' + clientId ) || document.getElementById( 'block-' + clientId );
+			if ( node && node.scrollIntoView ) {
+				node.scrollIntoView( { block: 'center', behavior: 'smooth' } );
+			}
+		}, 50 );
+	}
+
+	/**
+	 * Undoes the last change in the editor, the same step Ctrl+Z (⌘Z) undoes.
+	 */
+	function undoLast() {
+		const editor = wp.data.dispatch( 'core/editor' );
+		const core = wp.data.dispatch( 'core' );
+		if ( editor && editor.undo ) {
+			editor.undo();
+		} else if ( core && core.undo ) {
+			core.undo();
+		}
+	}
+
+	/**
+	 * Whether a revision is an autosave.
+	 *
+	 * @param {Object} revision Revision from the REST API.
+	 * @return {boolean} True for autosaves.
+	 */
+	function isAutosave( revision ) {
+		return !! revision.slug && revision.slug.indexOf( '-autosave-' ) !== -1;
 	}
 
 	/**
@@ -299,14 +435,16 @@
 					context: 'edit',
 					per_page: PER_PAGE,
 					page,
-					_fields: 'id,wp_id,modified,date_gmt,slug,content.raw,axle_block_restore_author',
+					_fields: 'id,wp_id,author,modified,date_gmt,slug,content.raw,axle_block_restore_author',
 				} ),
 			} )
 				.then( ( items ) => {
 					// A revision saved while the window is open shifts the pages, so skip ones already listed.
 					setRevisions( ( previous ) => {
 						const seen = new Set( previous.map( ( revision ) => revision.id ) );
-						return previous.concat( items.map( prepare ).filter( ( item ) => ! seen.has( item.id ) ) );
+						// Somebody else's autosave is unsaved work, not history. It is listed apart, and only for people who may see it.
+						const mine = ( item ) => ! isAutosave( item ) || undefined === item.author || Number( item.author ) === Number( config().userId );
+						return previous.concat( items.filter( mine ).map( prepare ).filter( ( item ) => ! seen.has( item.id ) ) );
 					} );
 					setHasMore( items.length === PER_PAGE );
 				} )
@@ -315,13 +453,51 @@
 					if ( fetchError && 'rest_invalid_template' === fetchError.code ) {
 						setNone( true );
 					} else {
-						setError( ( fetchError && fetchError.message ) || __( 'Could not load revisions.', 'axle-block-restore' ) );
+						setError( ( fetchError && fetchError.message ) || __( 'Could not load revisions. Check your connection, then try again.', 'axle-block-restore' ) );
 					}
 				} )
 				.finally( () => setLoading( false ) );
 		}, [ post.id, post.restBase, post.restNamespace, post.fromTheme, page, attempt ] );
 
 		return { revisions, loading, error, none, hasMore, loadMore: () => setPage( page + 1 ), retry: () => setAttempt( attempt + 1 ) };
+	}
+
+	/**
+	 * Other people's autosaves of a post: their unsaved work.
+	 *
+	 * Only asked for when the server says the person may see them. The server
+	 * checks again, per post, and answers with nothing otherwise.
+	 *
+	 * @param {Object} post Entity: post type and ID.
+	 * @return {Object[]} Prepared autosaves, newest first, each with `foreignAutosave: true`.
+	 */
+	function useAutosaves( post ) {
+		const [ items, setItems ] = useState( [] );
+		const allowed = !! config().canSeeAutosaves && config().postTypes.indexOf( post.postType ) !== -1 && Number( post.id ) > 0;
+
+		useEffect( () => {
+			if ( ! allowed ) {
+				return undefined;
+			}
+			let cancelled = false;
+			wp.apiFetch( { path: '/axle-block-restore/v1/autosaves/' + Number( post.id ) } ).then(
+				( found ) => {
+					if ( ! cancelled ) {
+						setItems( found.map( ( item ) => Object.assign( prepare( item ), { foreignAutosave: true } ) ) );
+					}
+				},
+				() => {
+					if ( ! cancelled ) {
+						setItems( [] );
+					}
+				}
+			);
+			return () => {
+				cancelled = true;
+			};
+		}, [ allowed, post.id ] );
+
+		return items;
 	}
 
 	/**
@@ -355,13 +531,13 @@
 	/**
 	 * Word-level changes from the current text to the revision's text.
 	 *
-	 * @param {Object} props Text now and text in the revision.
+	 * @param {Object} props Text before and text after, and a label for assistive technology.
 	 * @return {Element} Paragraph with <del> and <ins>.
 	 */
-	function DiffView( { before, after } ) {
+	function DiffView( { before, after, label } ) {
 		return el(
 			'p',
-			{ className: 'abr-diff', 'aria-label': __( 'Changes this restore would make', 'axle-block-restore' ) },
+			{ className: 'axle-block-restore-diff', 'aria-label': label || __( 'Changes this restore would make', 'axle-block-restore' ) },
 			matching.wordDiff( before, after ).map( ( part, index ) => {
 				if ( 'same' === part.type ) {
 					return part.text;
@@ -398,7 +574,7 @@
 
 		return el(
 			'ul',
-			{ className: 'abr-settings', 'aria-label': __( 'Settings that would change', 'axle-block-restore' ) },
+			{ className: 'axle-block-restore-settings', 'aria-label': __( 'Settings that would change', 'axle-block-restore' ) },
 			changes.map( ( change ) =>
 				el(
 					'li',
@@ -421,7 +597,7 @@
 	 * @param {Object} props Block in the revision, block now (or null), and the restore callback.
 	 * @return {Element|null} Collapsed panel.
 	 */
-	function InnerChanges( { old, cur, onRestore } ) {
+	function InnerChanges( { old, cur, onRestore, onInsertBelow } ) {
 		const entries = useMemo( () => ( cur && -1 === OWN_NOTHING_INSIDE.indexOf( old.name ) ? matching.diffTree( old, cur ) : [] ), [ old, cur ] );
 		if ( ! entries.length ) {
 			return null;
@@ -436,7 +612,7 @@
 		return el(
 			PanelBody,
 			{
-				className: 'abr-inner',
+				className: 'axle-block-restore-inner',
 				initialOpen: false,
 				title: sprintf(
 					/* translators: 1: blocks inside that would be added, 2: removed, 3: changed. */
@@ -448,28 +624,39 @@
 			},
 			el(
 				'ul',
-				{ className: 'abr-inner__list', 'aria-label': __( 'Differences inside this block', 'axle-block-restore' ) },
+				{ className: 'axle-block-restore-inner__list', 'aria-label': __( 'Differences inside this block', 'axle-block-restore' ) },
 				entries.map( ( entry, index ) => {
 					const shown = describe( 'removed' === entry.type ? entry.curBlock : entry.oldBlock );
 					const before = 'changed' === entry.type ? describe( entry.curBlock ).text : null;
 
 					return el(
 						'li',
-						{ key: index, className: 'abr-inner__item' },
+						{ key: index, className: 'axle-block-restore-inner__item' },
 						el(
 							'div',
-							{ className: 'abr-card__head' },
+							{ className: 'axle-block-restore-card__head' },
 							el( 'strong', null, shown.title ),
 							el( Tone, { tone: STATE_TONES[ entry.type ], state: 'inner-' + entry.type }, labels[ entry.type ] )
 						),
-						shown.text && el( 'p', { className: 'abr-card__excerpt' }, matching.excerpt( shown.text, '', 160 ) ),
+						shown.text && el( 'p', { className: 'axle-block-restore-card__excerpt' }, matching.excerpt( shown.text, '', 160 ) ),
 						null !== before && before !== shown.text && el( DiffView, { before, after: shown.text } ),
 						'removed' !== entry.type &&
 							el(
-								Button,
-								{ variant: 'secondary', size: 'small', onClick: () => onRestore( entry ) },
-								/* translators: %s: block type, e.g. "Paragraph". */
-								sprintf( __( 'Restore this %s', 'axle-block-restore' ), shown.title )
+								'div',
+								{ className: 'axle-block-restore-card__actions' },
+								el(
+									Button,
+									{ variant: 'secondary', size: 'small', onClick: () => onRestore( entry ) },
+									/* translators: %s: block type, e.g. "Paragraph". */
+									sprintf( __( 'Restore this %s', 'axle-block-restore' ), shown.title )
+								),
+								'changed' === entry.type &&
+									el(
+										Button,
+										{ variant: 'secondary', size: 'small', onClick: () => onInsertBelow( entry ) },
+										/* translators: %s: block type, e.g. "Paragraph". */
+										sprintf( __( 'Insert this %s below as a copy', 'axle-block-restore' ), shown.title )
+									)
 							)
 					);
 				} )
@@ -507,14 +694,14 @@
 
 		return el(
 			Card,
-			{ className: 'abr-card' + ( focused ? ' is-focused' : '' ), size: 'small', ref },
+			{ className: 'axle-block-restore-card' + ( focused ? ' is-focused' : '' ), size: 'small', ref },
 			el(
 				CardHeader,
 				null,
 				el( 'strong', null, item.title ),
 				el(
 					'span',
-					{ className: 'abr-card__badges' },
+					{ className: 'axle-block-restore-card__badges' },
 					focused && el( Tone, { tone: 'info', state: 'found' }, __( 'Found by your search', 'axle-block-restore' ) ),
 					status && el( Tone, { tone: STATE_TONES[ status.type ], state: status.type }, status.label )
 				)
@@ -523,13 +710,13 @@
 				CardBody,
 				null,
 				item.text
-					? el( 'p', { className: 'abr-card__excerpt' }, el( Highlight, { text: matching.excerpt( item.text, query, 240 ), query } ) )
-					: el( 'p', { className: 'abr-card__excerpt is-empty' }, __( 'No text in this block.', 'axle-block-restore' ) ),
+					? el( 'p', { className: 'axle-block-restore-card__excerpt' }, el( Highlight, { text: matching.excerpt( item.text, query, 240 ), query } ) )
+					: el( 'p', { className: 'axle-block-restore-card__excerpt is-empty' }, __( 'No text in this block.', 'axle-block-restore' ) ),
 				meta,
 				inside > 0 &&
 					el(
 						'p',
-						{ className: 'abr-card__meta' },
+						{ className: 'axle-block-restore-card__meta' },
 						sprintf(
 							/* translators: %d: number of blocks inside this block. */
 							_n( 'Holds %d inner block. Restoring it brings them all back in one step.', 'Holds %d inner blocks. Restoring it brings them all back in one step.', inside, 'axle-block-restore' ),
@@ -554,13 +741,13 @@
 						variant && el( SettingChanges, { changes: variant.changes } ),
 						variant && compareText === shownText && ! variant.changes.length && el( 'p', null, __( 'Nothing in this block would change.', 'axle-block-restore' ) )
 					),
-				'preview' === view && el( 'div', { className: 'abr-card__preview' }, el( BlockPreview, { blocks: previewBlocks, viewportWidth: 800 } ) ),
+				'preview' === view && el( 'div', { className: 'axle-block-restore-card__preview' }, el( BlockPreview, { blocks: previewBlocks, viewportWidth: 800 } ) ),
 				el(
 					'div',
-					{ className: 'abr-card__actions' },
-					actions,
+					{ className: 'axle-block-restore-card__actions' },
+					el( Button, { variant: 'tertiary', isPressed: 'preview' === view, onClick: () => toggle( 'preview' ) }, __( 'Preview', 'axle-block-restore' ) ),
 					canDiff && el( Button, { variant: 'tertiary', isPressed: 'diff' === view, onClick: () => toggle( 'diff' ) }, __( 'Show changes', 'axle-block-restore' ) ),
-					el( Button, { variant: 'tertiary', isPressed: 'preview' === view, onClick: () => toggle( 'preview' ) }, __( 'Preview', 'axle-block-restore' ) )
+					actions
 				)
 			)
 		);
@@ -659,7 +846,7 @@
 						: 0 === index && item.samePosition
 						? { type: 'match', label: __( 'Best match', 'axle-block-restore' ) }
 						: null,
-					inner: el( InnerChanges, { old: item.block, cur: target.block, onRestore: ( entry ) => onRestoreInner( entry, target.block ) } ),
+					inner: el( InnerChanges, { old: item.block, cur: target.block, onRestore: ( entry ) => onRestoreInner( entry, target.block ), onInsertBelow: ( entry ) => onRestoreInner( entry, target.block, 'below' ) } ),
 					actions: item.same
 						? null
 						: el(
@@ -678,8 +865,8 @@
 										{ variant: 'secondary', disabled: byMode.style.same, onClick: () => onRestore( 'style', byMode.style.block ) },
 										__( 'Restore styling only', 'axle-block-restore' )
 									),
-								el( Button, { variant: 'secondary', onClick: () => onInsertAfter( item.block ) }, __( 'Insert below it', 'axle-block-restore' ) ),
-								notes.length > 0 && el( 'span', { className: 'abr-card__note' }, notes.join( ' ' ) )
+								el( Button, { variant: 'secondary', onClick: () => onInsertAfter( item.block ) }, __( 'Insert below as a copy', 'axle-block-restore' ) ),
+								notes.length > 0 && el( 'span', { className: 'axle-block-restore-card__note' }, notes.join( ' ' ) )
 						  ),
 				} );
 			} )
@@ -692,7 +879,7 @@
 	 * @param {Object} props Revision, current blocks, query, focus text and callbacks.
 	 * @return {Element} List.
 	 */
-	function RevisionBlocks( { revision, current, query, focusText, onReplaceAt, onInsertAt, onRestoreInner } ) {
+	function RevisionBlocks( { revision, current, query, focusText, onReplaceAt, onInsertAt, onInsertBelow, onRestoreInner } ) {
 		const [ showAll, setShowAll ] = useState( !! focusText );
 		const statuses = matching.classify( revision.top, current );
 		const items = revision.top.map( ( item, index ) => ( { item, index, status: statuses[ index ] } ) );
@@ -709,7 +896,7 @@
 			null,
 			el(
 				'p',
-				{ className: 'abr-summary' },
+				{ className: 'axle-block-restore-summary' },
 				sprintf(
 					/* translators: 1: blocks in the revision, 2: how many differ from now. */
 					_n( '%1$d block in this revision, %2$d different from now.', '%1$d blocks in this revision, %2$d different from now.', items.length, 'axle-block-restore' ),
@@ -734,7 +921,7 @@
 					status: { type: row.status, label: labels[ row.status ] },
 					inner:
 						'changed' === row.status
-							? el( InnerChanges, { old: row.item.block, cur: current[ row.index ].block, onRestore: ( entry ) => onRestoreInner( entry, current[ row.index ].block ) } )
+							? el( InnerChanges, { old: row.item.block, cur: current[ row.index ].block, onRestore: ( entry ) => onRestoreInner( entry, current[ row.index ].block ), onInsertBelow: ( entry ) => onRestoreInner( entry, current[ row.index ].block, 'below' ) } )
 							: null,
 					actions:
 						'same' === row.status
@@ -744,14 +931,325 @@
 									null,
 									'changed' === row.status &&
 										el( Button, { variant: 'primary', onClick: () => onReplaceAt( row.item.block, row.index ) }, __( 'Replace current version', 'axle-block-restore' ) ),
-									el(
-										Button,
-										{ variant: 'missing' === row.status ? 'primary' : 'secondary', onClick: () => onInsertAt( row.item.block, row.index ) },
-										'missing' === row.status ? __( 'Restore it here', 'axle-block-restore' ) : __( 'Insert as a copy', 'axle-block-restore' )
-									)
+									'missing' === row.status && el( Button, { variant: 'primary', onClick: () => onInsertAt( row.item.block, row.index ) }, __( 'Restore it here', 'axle-block-restore' ) ),
+									el( Button, { variant: 'secondary', onClick: () => onInsertBelow( row.item.block, row.index ) }, __( 'Insert below as a copy', 'axle-block-restore' ) )
 							  ),
 				} )
 			)
+		);
+	}
+
+	/**
+	 * One step in the history of a block: what happened, who did it and when, what changed, and what to do with that version.
+	 *
+	 * @param {Object} props Timeline entry, the block in the editor, date format and the restore callbacks.
+	 * @return {Element} Card.
+	 */
+	function HistoryEntry( { entry, target, format, linked, onRestore, onInsertAfter, onCopy } ) {
+		const [ view, setView ] = useState( null );
+		const cardRef = useRef();
+		// The version a link pointed at is brought into view.
+		useEffect( () => {
+			if ( linked && cardRef.current && cardRef.current.scrollIntoView ) {
+				cardRef.current.scrollIntoView( { block: 'center' } );
+			}
+		}, [ linked ] );
+		const labels = {
+			first: __( 'Oldest version found', 'axle-block-restore' ),
+			added: __( 'Added', 'axle-block-restore' ),
+			edited: __( 'Edited', 'axle-block-restore' ),
+			removed: __( 'Removed', 'axle-block-restore' ),
+			readded: __( 'Added back', 'axle-block-restore' ),
+		};
+		const isCurrent = 'current' === entry.revisionId;
+		const item = entry.item;
+		const change = entry.change;
+		const same = !! item && ! isCurrent && item.print === target.print;
+		const later = entry.revisionIds.length - 1;
+		const names = { content: __( 'Content only', 'axle-block-restore' ), style: __( 'Styling only', 'axle-block-restore' ) };
+		const modes = useMemo( restoreModes, [] );
+		// Building the partial restores is the costly part, so it waits until they are asked for.
+		const variants = useMemo(
+			() => ( 'more' === view && item ? modes.filter( ( mode ) => 'replace' !== mode ).map( ( mode ) => Object.assign( restoreVariant( target, item, mode ), { name: names[ mode ] } ) ) : [] ),
+			// eslint-disable-next-line react-hooks/exhaustive-deps
+			[ view, item, target.print, modes ]
+		);
+		const toggle = ( name ) => setView( view === name ? null : name );
+		const previousText = entry.previous ? entry.previous.text : '';
+		let body = null;
+
+		if ( 'removed' === entry.type ) {
+			body = el(
+				'p',
+				{ className: 'axle-block-restore-card__excerpt' },
+				previousText
+					? /* translators: %s: the text the block had. */
+					  sprintf( __( 'It was gone from this save on. The last version said: %s', 'axle-block-restore' ), matching.excerpt( previousText, '', 160 ) )
+					: __( 'It was gone from this save on. It had no text.', 'axle-block-restore' )
+			);
+		} else if ( change && change.text && entry.previous ) {
+			body = el( DiffView, { before: previousText, after: item.text, label: __( 'Changes in this version', 'axle-block-restore' ) } );
+		} else if ( item.text ) {
+			body = el( 'p', { className: 'axle-block-restore-card__excerpt' }, matching.excerpt( item.text, '', 240 ) );
+		} else {
+			body = el( 'p', { className: 'axle-block-restore-card__excerpt is-empty' }, __( 'No text in this block.', 'axle-block-restore' ) );
+		}
+
+		return el(
+			Card,
+			{ className: 'axle-block-restore-card axle-block-restore-history__entry' + ( linked ? ' is-linked' : '' ), size: 'small', ref: cardRef },
+			el(
+				CardHeader,
+				null,
+				el( Tone, { tone: STATE_TONES[ entry.type ], state: 'history-' + entry.type }, labels[ entry.type ] ),
+				el(
+					'span',
+					{ className: 'axle-block-restore-card__badges' },
+					linked && el( Tone, { tone: 'info', state: 'linked' }, __( 'From your link', 'axle-block-restore' ) ),
+					isCurrent && el( Tone, { tone: STATE_TONES.current, state: 'current' }, __( 'Not saved yet', 'axle-block-restore' ) ),
+					same && el( Tone, { tone: 'good', state: 'same' }, __( 'Same as now', 'axle-block-restore' ) )
+				)
+			),
+			el(
+				CardBody,
+				null,
+				el(
+					'p',
+					{ className: 'axle-block-restore-card__meta' },
+					isCurrent
+						? __( 'In the editor now', 'axle-block-restore' )
+						: [
+								entry.author
+									? /* translators: %s: name of the person who saved the revision. */
+									  sprintf( __( 'Saved by %s', 'axle-block-restore' ), entry.author )
+									: __( 'Saved', 'axle-block-restore' ),
+								' · ',
+								el( When, { key: 'when', value: entry.when, format } ),
+								entry.autosave && el( 'span', { key: 'auto', className: 'axle-block-restore-tag' }, __( 'Autosave', 'axle-block-restore' ) ),
+								later > 0 &&
+									' · ' +
+										sprintf(
+											/* translators: %d: number of later saves that kept this version. */
+											_n( 'Kept in %d later save', 'Kept in %d later saves', later, 'axle-block-restore' ),
+											later
+										),
+						  ]
+				),
+				body,
+				change && change.attributes.length > 0 && el( 'p', { className: 'axle-block-restore-card__meta' }, __( 'Settings changed: ', 'axle-block-restore' ), change.attributes.map( ( name, index ) => el( Fragment, { key: name }, index > 0 && ', ', el( 'code', null, name ) ) ) ),
+				change &&
+					change.inner &&
+					el(
+						'p',
+						{ className: 'axle-block-restore-card__meta' },
+						sprintf(
+							/* translators: 1: blocks inside that were added, 2: removed, 3: changed. */
+							__( 'Inside: %1$d added, %2$d removed, %3$d changed', 'axle-block-restore' ),
+							change.inner.added,
+							change.inner.removed,
+							change.inner.changed
+						)
+					),
+				'preview' === view && item && el( 'div', { className: 'axle-block-restore-card__preview' }, el( BlockPreview, { blocks: [ item.block ], viewportWidth: 800 } ) ),
+				'more' === view &&
+					item &&
+					el(
+						'div',
+						{ className: 'axle-block-restore-card__actions' },
+						variants.map( ( variant ) =>
+							el(
+								Button,
+								{ key: variant.id, variant: 'secondary', disabled: variant.same, onClick: () => onRestore( variant.id, variant.block ) },
+								'content' === variant.id ? __( 'Restore content only', 'axle-block-restore' ) : __( 'Restore styling only', 'axle-block-restore' )
+							)
+						),
+						el( Button, { variant: 'secondary', onClick: () => onCopy( item.block ) }, __( 'Copy block', 'axle-block-restore' ) )
+					),
+				item &&
+					el(
+						'div',
+						{ className: 'axle-block-restore-card__actions' },
+						el( Button, { variant: 'tertiary', isPressed: 'preview' === view, onClick: () => toggle( 'preview' ) }, __( 'Preview', 'axle-block-restore' ) ),
+						! isCurrent && ! same && el( Button, { variant: 'primary', onClick: () => onRestore( 'replace', item.block ) }, __( 'Replace current block', 'axle-block-restore' ) ),
+						! isCurrent && ! same && el( Button, { variant: 'secondary', onClick: () => onInsertAfter( item.block ) }, __( 'Insert below as a copy', 'axle-block-restore' ) ),
+						! isCurrent && ! same && el( Button, { variant: 'tertiary', isPressed: 'more' === view, onClick: () => toggle( 'more' ) }, __( 'More ways to restore', 'axle-block-restore' ) )
+					)
+			)
+		);
+	}
+
+	/**
+	 * The window's title: it names what the open tab shows.
+	 *
+	 * @param {string}      view   Open tab: revisions, history, removed or other.
+	 * @param {Object|null} target The block the window was opened for, described.
+	 * @return {string} Title.
+	 */
+	function modalTitle( view, target ) {
+		let title;
+		if ( 'history' === view && target ) {
+			/* translators: %s: block type, e.g. "Paragraph". */
+			title = sprintf( __( 'History of this %s', 'axle-block-restore' ), target.title );
+		} else if ( 'removed' === view ) {
+			title = __( 'Removed blocks', 'axle-block-restore' );
+		} else if ( 'other' === view ) {
+			title = __( 'Copy from another post', 'axle-block-restore' );
+		} else if ( target ) {
+			/* translators: %s: block type, e.g. "Paragraph". */
+			title = sprintf( __( 'Restore this %s from a revision', 'axle-block-restore' ), target.title );
+		} else {
+			title = __( 'Restore blocks from a revision', 'axle-block-restore' );
+		}
+
+		/**
+		 * Filters the title of the restore window.
+		 *
+		 * @param {string}      title  Default: names the open tab.
+		 * @param {string}      view   Open tab: revisions, history, removed or other.
+		 * @param {Object|null} target The block the window was opened for, or null.
+		 */
+		const filtered = applyFilters( 'axleBlockRestore.windowTitle', title, view, target );
+		return 'string' === typeof filtered && filtered ? filtered : title;
+	}
+
+	/**
+	 * Every version the selected block had, newest first, built a page of revisions at a time.
+	 *
+	 * @param {Object} props The block, the loaded revisions and their state, and the restore callbacks.
+	 * @return {Element} View.
+	 */
+	function BlockHistory( { target, blocks, revisions, loading, error, none, hasMore, loadMore, retry, noun, linkedRevision, onRestore, onInsertAfter, onCopy } ) {
+		const limit = useMemo( historyRevisions, [] );
+		const settings = useMemo( historySettings, [] );
+		const [ cap, setCap ] = useState( limit );
+		const [ shown, setShown ] = useState( MAX_HISTORY_ENTRIES );
+		const cache = useRef( null );
+		const format = getDateSettings().formats.datetime;
+		const key = [ target.name, target.print, target.path.join( '.' ) ].join( '|' );
+		const looked = revisions.slice( 0, cap );
+		const fetching = loading || ( revisions.length < cap && hasMore && ! error );
+
+		// Loaded 50 at a time, so keep asking for the next page until the cap.
+		useEffect( () => {
+			if ( revisions.length < cap && hasMore && ! loading && ! error ) {
+				loadMore();
+			}
+		}, [ revisions.length, cap, hasMore, loading, error ] ); // eslint-disable-line react-hooks/exhaustive-deps
+
+		// Each page of revisions only adds steps to the timeline that is there already.
+		const timeline = useMemo( () => {
+			let held = cache.current && cache.current.key === key && cache.current.timeline.steps.length <= looked.length ? cache.current.timeline : null;
+			if ( ! held ) {
+				held = matching.startTimeline(
+					target,
+					matching.flatten( blocks ).map( ( item ) => Object.assign( describe( item.block ), { path: item.path } ) )
+				);
+			}
+			const fresh = looked.slice( held.steps.length ).map( ( revision ) => ( {
+				id: revision.id,
+				when: revision.when,
+				author: revision.axle_block_restore_author || '',
+				autosave: isAutosave( revision ),
+				items: revision.all,
+			} ) );
+			if ( fresh.length ) {
+				held = matching.advanceTimeline( held, fresh, settings );
+			}
+			cache.current = { key, timeline: held };
+			return held;
+		}, [ key, looked.length, revisions ] ); // eslint-disable-line react-hooks/exhaustive-deps
+
+		const entries = useMemo( () => {
+			const found = matching.timelineEntries( timeline, roleResolver( target.name ) );
+
+			/**
+			 * Filters the entries of a block's history.
+			 *
+			 * @param {Object[]} entries Newest first. Each has type (first, added, edited, removed or readded), revisionId (or "current" for what is not saved yet), revisionIds, when, author, autosave, item (the block version, with `block`, `text` and `name`, or null for removed), previous and change.
+			 * @param {Object}   details `clientId` of the block and `revisionIds` looked through.
+			 */
+			const filtered = applyFilters( 'axleBlockRestore.historyEntries', found, { clientId: target.block.clientId, revisionIds: looked.map( ( revision ) => revision.id ) } );
+			return Array.isArray( filtered ) ? filtered : found;
+		}, [ timeline ] ); // eslint-disable-line react-hooks/exhaustive-deps
+
+		// The entry a link names, so it is shown even when it is further down the list than the first page.
+		const linkedIndex = linkedRevision ? entries.findIndex( ( entry ) => entry.revisionIds && entry.revisionIds.indexOf( linkedRevision ) !== -1 ) : -1;
+		useEffect( () => {
+			if ( linkedIndex >= shown ) {
+				setShown( linkedIndex + 1 );
+			}
+		}, [ linkedIndex ] ); // eslint-disable-line react-hooks/exhaustive-deps
+
+		const finished = ! fetching && ! error && looked.length > 0;
+		useEffect( () => {
+			if ( finished ) {
+				speak(
+					sprintf(
+						/* translators: 1: number of changes, 2: number of revisions looked through. */
+						__( '%1$d changes to this block found in %2$d revisions.', 'axle-block-restore' ),
+						entries.length,
+						looked.length
+					)
+				);
+			}
+		}, [ finished ] ); // eslint-disable-line react-hooks/exhaustive-deps
+
+		if ( error ) {
+			return el( Notice, { status: 'error', isDismissible: false, actions: [ { label: __( 'Try again', 'axle-block-restore' ), onClick: retry } ] }, error );
+		}
+		if ( none ) {
+			return el(
+				Notice,
+				{ status: 'info', isDismissible: false },
+				/* translators: %s: what is being edited, e.g. "template". */
+				sprintf( __( 'This %s still comes from the theme, so it has no revisions. Change it and save, and come back to see this block\'s history.', 'axle-block-restore' ), noun )
+			);
+		}
+		if ( loading && ! looked.length ) {
+			return el( 'p', { className: 'axle-block-restore-loading', role: 'status', 'aria-busy': 'true' }, el( Spinner ), ' ', __( 'Looking through revisions…', 'axle-block-restore' ) );
+		}
+		if ( ! looked.length ) {
+			return el(
+				Notice,
+				{ status: 'info', isDismissible: false },
+				/* translators: %s: what is being edited, e.g. "post". */
+				sprintf( __( 'This %s has no revisions yet, so this block has no history. WordPress saves one each time it is updated.', 'axle-block-restore' ), noun )
+			);
+		}
+
+		return el(
+			'div',
+			{ className: 'axle-block-restore-history', 'aria-busy': fetching ? 'true' : 'false' },
+			el(
+				'p',
+				{ className: 'axle-block-restore-summary', role: 'status' },
+				sprintf(
+					/* translators: %d: number of changes found to the block. */
+					_n( '%d change to this block found.', '%d changes to this block found.', entries.length, 'axle-block-restore' ),
+					entries.length
+				),
+				' ',
+				sprintf(
+					/* translators: %d: number of revisions looked through. */
+					_n( 'Looked through %d revision.', 'Looked through %d revisions.', looked.length, 'axle-block-restore' ),
+					looked.length
+				),
+				fetching && el( Fragment, null, ' ', el( Spinner ) )
+			),
+			1 === entries.length && ! fetching && el( Notice, { status: 'info', isDismissible: false }, __( 'This block has no earlier versions in the revisions looked through. It may be new, or older than they reach.', 'axle-block-restore' ) ),
+			el(
+				'ol',
+				{ className: 'axle-block-restore-timeline', 'aria-label': __( 'Versions of this block, newest first', 'axle-block-restore' ) },
+				entries.slice( 0, shown ).map( ( entry, index ) =>
+					el(
+						'li',
+						{ key: entry.type + ':' + entry.revisionId + ':' + index, className: 'axle-block-restore-timeline__item' },
+						el( HistoryEntry, { entry, target, format, linked: index === linkedIndex, onRestore, onInsertAfter, onCopy } )
+					)
+				)
+			),
+			entries.length > shown && el( Button, { variant: 'secondary', onClick: () => setShown( shown + MAX_HISTORY_ENTRIES ) }, __( 'Show older changes', 'axle-block-restore' ) ),
+			! fetching && ( hasMore || revisions.length > cap ) && el( Button, { variant: 'link', onClick: () => setCap( cap + limit ) }, __( 'Look further back', 'axle-block-restore' ) )
 		);
 	}
 
@@ -768,30 +1266,30 @@
 
 		return el(
 			'ul',
-			{ className: 'abr-results', 'aria-label': __( 'Search results', 'axle-block-restore' ) },
+			{ className: 'axle-block-restore-results', 'aria-label': __( 'Search results', 'axle-block-restore' ) },
 			results.map( ( result, index ) => {
 				const newest = revisionsById[ result.revisionIds[ 0 ] ];
 				const type = getBlockType( result.name );
 
 				return el(
 					'li',
-					{ key: index, className: 'abr-result' },
+					{ key: index, className: 'axle-block-restore-result' },
 					el(
 						Card,
 						{ size: 'small' },
 						el(
 							CardBody,
 							null,
-							el( 'p', { className: 'abr-result__text' }, el( Highlight, { text: matching.excerpt( result.text, query, 200 ), query } ) ),
+							el( 'p', { className: 'axle-block-restore-result__text' }, el( Highlight, { text: matching.excerpt( result.text, query, 200 ), query } ) ),
 							el(
 								'p',
-								{ className: 'abr-result__meta' },
+								{ className: 'axle-block-restore-result__meta' },
 								sprintf(
 									/* translators: 1: block type, 2: number of revisions, 3: date of the newest one. */
 									_n( '%1$s in %2$d revision, newest %3$s', '%1$s in %2$d revisions, newest %3$s', result.revisionIds.length, 'axle-block-restore' ),
 									type ? type.title : result.name,
 									result.revisionIds.length,
-									labelFor( newest, true )
+									labelFor( newest )
 								)
 							),
 							el( Button, { variant: 'secondary', onClick: () => onPick( result ) }, __( 'Show in revision', 'axle-block-restore' ) )
@@ -812,13 +1310,21 @@
 		if ( ! value ) {
 			return null;
 		}
-		let relative = '';
+		return el( 'time', { dateTime: value, title: dateI18n( format, value ) }, relativeText( value ) || dateI18n( format, value ) );
+	}
+
+	/**
+	 * A time as "3 days ago", or an empty string where it cannot be worked out.
+	 *
+	 * @param {string} value ISO time.
+	 * @return {string} Relative text.
+	 */
+	function relativeText( value ) {
 		try {
-			relative = humanTimeDiff ? humanTimeDiff( value ) : '';
+			return humanTimeDiff ? humanTimeDiff( value ) : '';
 		} catch ( e ) {
-			relative = '';
+			return '';
 		}
-		return el( 'time', { dateTime: value, title: dateI18n( format, value ) }, relative || dateI18n( format, value ) );
 	}
 
 	/**
@@ -878,7 +1384,7 @@
 			);
 		}
 		if ( loading && ! looked.length ) {
-			return el( 'p', { className: 'abr-loading' }, el( Spinner ), ' ', __( 'Looking through revisions…', 'axle-block-restore' ) );
+			return el( 'p', { className: 'axle-block-restore-loading', role: 'status', 'aria-busy': 'true' }, el( Spinner ), ' ', __( 'Looking through revisions…', 'axle-block-restore' ) );
 		}
 		if ( ! looked.length ) {
 			return el(
@@ -905,7 +1411,7 @@
 		return el(
 			Fragment,
 			null,
-			el( 'p', { className: 'abr-summary' }, summary, loading && el( Fragment, null, ' ', el( Spinner ) ) ),
+			el( 'p', { className: 'axle-block-restore-summary', role: 'status' }, summary, loading && el( Fragment, null, ' ', el( Spinner ) ) ),
 			! removed.length &&
 				el(
 					Notice,
@@ -924,7 +1430,7 @@
 					status: entry.rewritten ? { type: 'changed', label: __( 'Rewritten since', 'axle-block-restore' ) } : { type: 'removed', label: __( 'Removed', 'axle-block-restore' ) },
 					meta: el(
 						'p',
-						{ className: 'abr-card__meta' },
+						{ className: 'axle-block-restore-card__meta' },
 						author
 							? /* translators: %s: name of the person who saved the revision. */
 							  sprintf( __( 'Last in a revision saved by %s', 'axle-block-restore' ), author )
@@ -968,7 +1474,7 @@
 				path: addQueryArgs( `/${ post.restNamespace }/${ post.restBase }/${ post.id }`, { context: 'edit', _fields: 'id,modified_gmt,content.raw' } ),
 			} )
 				.then( ( item ) => setState( { version: prepare( Object.assign( {}, item, { id: 'current', date_gmt: item.modified_gmt } ) ), loading: false, error: null } ) )
-				.catch( ( fetchError ) => setState( { version: null, loading: false, error: ( fetchError && fetchError.message ) || __( 'Could not load this post.', 'axle-block-restore' ) } ) );
+				.catch( ( fetchError ) => setState( { version: null, loading: false, error: ( fetchError && fetchError.message ) || __( 'Could not load this post. Check your connection, then try again.', 'axle-block-restore' ) } ) );
 		}, [ post.id, post.restBase, post.restNamespace, attempt ] );
 
 		return Object.assign( {}, state, { retry: () => setAttempt( attempt + 1 ) } );
@@ -991,7 +1497,7 @@
 				setState( ( previous ) => Object.assign( {}, previous, { loading: true, error: null } ) );
 				wp.apiFetch( { path: addQueryArgs( '/axle-block-restore/v1/posts', { search, exclude_id: excludeId || undefined } ) } )
 					.then( ( posts ) => current && setState( { posts, loading: false, error: null } ) )
-					.catch( ( fetchError ) => current && setState( { posts: [], loading: false, error: ( fetchError && fetchError.message ) || __( 'Could not search posts.', 'axle-block-restore' ) } ) );
+					.catch( ( fetchError ) => current && setState( { posts: [], loading: false, error: ( fetchError && fetchError.message ) || __( 'Could not search posts. Check your connection, then try again.', 'axle-block-restore' ) } ) );
 			}, 250 );
 			return () => {
 				current = false;
@@ -1030,17 +1536,19 @@
 			return el( Notice, { status: 'error', isDismissible: false, actions: [ { label: __( 'Try again', 'axle-block-restore' ), onClick: history.retry } ] }, history.error );
 		}
 		if ( currentVersion.loading || ! version ) {
-			return el( 'p', { className: 'abr-loading' }, el( Spinner ), ' ', __( 'Loading this post…', 'axle-block-restore' ) );
+			return el( 'p', { className: 'axle-block-restore-loading', role: 'status', 'aria-busy': 'true' }, el( Spinner ), ' ', __( 'Loading this post…', 'axle-block-restore' ) );
 		}
 
+		// An option holds plain text, so it carries both the relative and the exact time.
+		const stamp = ( item ) => ( relativeText( item.when ) ? relativeText( item.when ) + ' (' + dateI18n( format, item.when ) + ')' : dateI18n( format, item.when ) );
 		const label = ( item ) =>
 			'current' === item.id
 				? sprintf(
-						/* translators: %s: date the post was last saved. */
+						/* translators: %s: when the post was last saved, such as "3 days ago". */
 						__( 'Current version, saved %s', 'axle-block-restore' ),
-						dateI18n( format, item.when )
+						stamp( item )
 				  )
-				: [ dateI18n( format, item.when ), item.axle_block_restore_author ].filter( Boolean ).join( ' · ' );
+				: [ stamp( item ), item.axle_block_restore_author ].filter( Boolean ).join( ' · ' );
 
 		return el(
 			Fragment,
@@ -1074,7 +1582,7 @@
 					key: version.id + ':' + item.path.join( '.' ),
 					item,
 					status: null,
-					meta: item.path.length > 1 ? el( 'p', { className: 'abr-card__meta' }, __( 'Inside another block', 'axle-block-restore' ) ) : null,
+					meta: item.path.length > 1 ? el( 'p', { className: 'axle-block-restore-card__meta' }, __( 'Inside another block', 'axle-block-restore' ) ) : null,
 					actions: el(
 						Fragment,
 						null,
@@ -1105,9 +1613,9 @@
 				null,
 				el(
 					'div',
-					{ className: 'abr-source' },
+					{ className: 'axle-block-restore-source' },
 					el( 'strong', null, chosen.title || __( '(no title)', 'axle-block-restore' ) ),
-					el( 'span', { className: 'abr-card__meta' }, chosen.type_label ),
+					el( 'span', { className: 'axle-block-restore-card__meta' }, chosen.type_label ),
 					el( Button, { variant: 'tertiary', onClick: () => setChosen( null ) }, __( 'Choose another post', 'axle-block-restore' ) )
 				),
 				el( SourceBlocks, {
@@ -1122,7 +1630,7 @@
 		return el(
 			Fragment,
 			null,
-			el( 'p', { className: 'abr-summary' }, __( 'Search the posts and pages you can edit, pick one of its versions, then copy a block from it.', 'axle-block-restore' ) ),
+			el( 'p', { className: 'axle-block-restore-summary' }, __( 'Search the posts and pages you can edit, pick one of its versions, then copy a block from it.', 'axle-block-restore' ) ),
 			el( SearchControl, {
 				label: __( 'Search posts and pages', 'axle-block-restore' ),
 				placeholder: __( 'Search by title or text…', 'axle-block-restore' ),
@@ -1132,7 +1640,7 @@
 				__next40pxDefaultSize: true,
 			} ),
 			error && el( Notice, { status: 'error', isDismissible: false, actions: [ { label: __( 'Try again', 'axle-block-restore' ), onClick: retry } ] }, error ),
-			loading && el( 'p', { className: 'abr-loading' }, el( Spinner ), ' ', __( 'Searching…', 'axle-block-restore' ) ),
+			loading && el( 'p', { className: 'axle-block-restore-loading', role: 'status', 'aria-busy': 'true' }, el( Spinner ), ' ', __( 'Searching…', 'axle-block-restore' ) ),
 			! loading &&
 				! error &&
 				! posts.length &&
@@ -1145,21 +1653,21 @@
 				posts.length > 0 &&
 				el(
 					'ul',
-					{ className: 'abr-results', 'aria-label': __( 'Posts you can edit', 'axle-block-restore' ) },
+					{ className: 'axle-block-restore-results', 'aria-label': __( 'Posts you can edit', 'axle-block-restore' ) },
 					posts.map( ( post ) =>
 						el(
 							'li',
-							{ key: post.id, className: 'abr-result' },
+							{ key: post.id, className: 'axle-block-restore-result' },
 							el(
 								Card,
 								{ size: 'small' },
 								el(
 									CardBody,
 									null,
-									el( 'p', { className: 'abr-result__text' }, el( 'strong', null, post.title || __( '(no title)', 'axle-block-restore' ) ) ),
+									el( 'p', { className: 'axle-block-restore-result__text' }, el( 'strong', null, post.title || __( '(no title)', 'axle-block-restore' ) ) ),
 									el(
 										'p',
-										{ className: 'abr-result__meta' },
+										{ className: 'axle-block-restore-result__meta' },
 										post.type_label,
 										' · ',
 										post.status,
@@ -1181,7 +1689,7 @@
 	 * @param {Object} props Selected block's client ID (or null for the whole entity), focusSearch, the view to open on ("revisions", "removed" or "other") and onClose.
 	 * @return {Element} Modal.
 	 */
-	function RestoreModal( { clientId, focusSearch, view: initialView, onClose } ) {
+	function RestoreModal( { clientId, focusSearch, view: initialView, link, onClose } ) {
 		const data = useSelect(
 			( select ) => {
 				const blockEditor = select( 'core/block-editor' );
@@ -1236,10 +1744,15 @@
 		);
 
 		const { replaceBlock, insertBlocks } = useDispatch( 'core/block-editor' );
-		const { createSuccessNotice } = useDispatch( 'core/notices' );
+		const { createSuccessNotice, createErrorNotice, removeNotice } = useDispatch( 'core/notices' );
 		const { revisions, loading, error, none, hasMore, loadMore, retry } = useRevisions( data.post );
-		const [ selectedId, setSelectedId ] = useState( null );
-		const [ view, setView ] = useState( [ 'removed', 'other' ].indexOf( initialView ) !== -1 ? initialView : 'revisions' );
+		const autosaves = useAutosaves( data.post );
+		// Unsaved work of other people comes first, then every saved revision. Only the "By revision" view lists the autosaves.
+		const listed = useMemo( () => autosaves.concat( revisions ), [ autosaves, revisions ] );
+		const linkedRevision = link && link.revision ? link.revision : 0;
+		const [ linkMissing, setLinkMissing ] = useState( !! ( link && link.missing ) );
+		const [ selectedId, setSelectedId ] = useState( linkedRevision || null );
+		const [ view, setView ] = useState( [ 'removed', 'other' ].indexOf( initialView ) !== -1 || ( 'history' === initialView && clientId ) ? initialView : 'revisions' );
 		const [ input, setInput ] = useState( '' );
 		const [ query, setQuery ] = useState( '' );
 		const rootRef = useRef();
@@ -1259,7 +1772,7 @@
 			 * @param {string}      details.postType     Post type of what is being restored in.
 			 * @param {number|string} details.postId     Its ID. Templates and template parts have IDs like "theme//slug".
 			 * @param {boolean}     details.focusSearch  True when it opened on the search box.
-			 * @param {string}      details.view         The view it opened on: revisions, removed or other.
+			 * @param {string}      details.view         The view it opened on: revisions, history, removed or other.
 			 */
 			doAction( 'axleBlockRestore.opened', { clientId: clientId || null, postType: data.post.postType, postId: data.post.id, focusSearch: !! focusSearch, view } );
 		}, [] ); // eslint-disable-line react-hooks/exhaustive-deps
@@ -1286,14 +1799,15 @@
 		// Differences per revision, against the editor as it is now.
 		const differences = useMemo( () => {
 			const result = {};
-			revisions.forEach( ( revision ) => {
+			listed.forEach( ( revision ) => {
 				result[ revision.id ] = matching.classify( revision.top, current ).filter( ( status ) => 'same' !== status ).length + Math.max( 0, current.length - revision.top.length );
 			} );
 			return result;
-		}, [ revisions, current ] );
+		}, [ listed, current ] );
 
 		useEffect( () => {
 			if ( null === selectedId && revisions.length ) {
+				// Saved revisions first: an autosave is only selected when you pick it.
 				const firstDifferent = revisions.find( ( revision ) => differences[ revision.id ] > 0 );
 				setSelectedId( ( firstDifferent || revisions[ 0 ] ).id );
 			}
@@ -1301,42 +1815,78 @@
 
 		const revisionsById = useMemo( () => {
 			const map = {};
-			revisions.forEach( ( revision ) => {
+			listed.forEach( ( revision ) => {
 				map[ revision.id ] = revision;
 			} );
 			return map;
-		}, [ revisions ] );
+		}, [ listed ] );
+
+		// A link names a revision that may be older than the first page: keep loading until it turns up or there is no more.
+		useEffect( () => {
+			if ( ! linkedRevision || revisionsById[ linkedRevision ] || loading ) {
+				return;
+			}
+			if ( hasMore ) {
+				loadMore();
+			} else if ( revisions.length || error || none ) {
+				setLinkMissing( true );
+				setSelectedId( null );
+			}
+		}, [ linkedRevision, revisionsById, loading, hasMore ] ); // eslint-disable-line react-hooks/exhaustive-deps
 
 		const results = useMemo( () => {
 			const found = matching.search(
-				revisions.map( ( revision ) => ( { id: revision.id, items: revision.all } ) ),
+				listed.map( ( revision ) => ( { id: revision.id, items: revision.all } ) ),
 				query
 			);
 			return target ? found.filter( ( result ) => result.name === target.name ) : found;
-		}, [ revisions, query, target ] );
+		}, [ listed, query, target ] );
 
 		const dateFormat = getDateSettings().formats.datetime;
-		const labelFor = ( revision, short ) => {
+		const labelFor = ( revision ) => {
 			if ( ! revision ) {
 				return '';
 			}
-			const parts = [ dateI18n( dateFormat, revision.when ) ];
-			if ( ! short && revision.axle_block_restore_author ) {
-				parts.push( revision.axle_block_restore_author );
-			}
-			return parts.join( ' · ' );
+			return relativeText( revision.when ) || dateI18n( dateFormat, revision.when );
 		};
 
 		const selected = revisionsById[ selectedId ];
-		const restored = __( 'Block restored. Save to keep it, or press Ctrl+Z (⌘Z) to undo.', 'axle-block-restore' );
 		const done = ( mode, block, revisionId, extra ) => {
-			createSuccessNotice( restored, { type: 'snackbar' } );
+			const copied = [ 'insert-after', 'insert-below', 'inner-insert-below' ].indexOf( mode ) !== -1;
+
+			/**
+			 * Filters the message shown after a block is restored or inserted.
+			 *
+			 * @param {string} message Default "Block restored." or, for a copy put next to the current block, "Block inserted below as a copy."
+			 * @param {string} mode    What happened, as in the `axleBlockRestore.restored` action.
+			 */
+			const message = applyFilters( 'axleBlockRestore.restoredMessage', copied ? __( 'Block inserted below as a copy.', 'axle-block-restore' ) : __( 'Block restored.', 'axle-block-restore' ), mode );
+			if ( copied ) {
+				// A copy sits next to the block it could replace, so the notice offers Compare as well as Undo.
+				// A snackbar holds one action only, so this one is the editor's own notice. One at a time.
+				createSuccessNotice( message, {
+					id: 'axle-block-restore-copy',
+					isDismissible: true,
+					actions: [
+						{
+							label: __( 'Undo', 'axle-block-restore' ),
+							onClick: () => {
+								undoLast();
+								removeNotice( 'axle-block-restore-copy' );
+							},
+						},
+						{ label: __( 'Compare', 'axle-block-restore' ), onClick: () => scrollToBlock( block.clientId ) },
+					],
+				} );
+			} else {
+				createSuccessNotice( message, { type: 'snackbar', actions: [ { label: __( 'Undo', 'axle-block-restore' ), onClick: undoLast } ] } );
+			}
 
 			/**
 			 * Fires after a block is restored from a revision.
 			 *
 			 * @param {Object} details            What happened.
-			 * @param {string} details.mode       replace, content, style, insert-after, replace-at, insert-at, inner-replace, inner-insert, removed-place, removed-end, removed-below, other-post-below or other-post-end.
+			 * @param {string} details.mode       replace, content, style, insert-after, replace-at, insert-at, insert-below, inner-replace, inner-insert, inner-insert-below, removed-place, removed-end, removed-below, other-post-below or other-post-end.
 			 * @param {Object} details.block      The restored block, as inserted.
 			 * @param {number|string} details.revisionId Revision it came from.
 			 * @param {number|string} details.postId Post, template, template part or pattern being edited.
@@ -1349,11 +1899,17 @@
 		};
 
 		// Restores a block from inside another one: replaces its counterpart, or inserts it into the block that holds it.
-		const restoreInner = ( entry, root ) => {
-			const copy = cloneBlock( entry.oldBlock );
+		const restoreInner = ( entry, root, how ) => {
 			if ( 'changed' === entry.type ) {
 				const counterpart = matching.blockAt( root, entry.curPath );
-				if ( counterpart ) {
+				if ( counterpart && 'below' === how ) {
+					// Next to the block it would replace, so the two can be compared.
+					const reader = wp.data.select( 'core/block-editor' );
+					const copy = freshCopy( entry.oldBlock );
+					insertBlocks( [ copy ], reader.getBlockIndex( counterpart.clientId ) + 1, reader.getBlockRootClientId( counterpart.clientId ) || undefined );
+					done( 'inner-insert-below', copy );
+				} else if ( counterpart ) {
+					const copy = freshCopy( entry.oldBlock, counterpart.clientId );
 					replaceBlock( counterpart.clientId, copy );
 					done( 'inner-replace', copy );
 				}
@@ -1361,6 +1917,7 @@
 			}
 			const parent = matching.blockAt( root, entry.parentPath );
 			if ( parent ) {
+				const copy = freshCopy( entry.oldBlock );
 				insertBlocks( [ copy ], Math.min( entry.index, parent.innerBlocks.length ), parent.clientId );
 				done( 'inner-insert', copy );
 			}
@@ -1368,7 +1925,7 @@
 
 		// Puts a removed block back: where it was, at the end, or below the selected block. One insert, so one undo step.
 		const putBack = ( how, entry, revision, currentAll ) => {
-			const copy = cloneBlock( entry.block );
+			const copy = freshCopy( entry.block );
 			let rootClientId = data.rootId;
 			let index = data.blocks.length;
 
@@ -1388,7 +1945,7 @@
 
 		// Copies a block from another post: below the selected block, or at the end. One insert, so one undo step.
 		const copyIn = ( block, how, version, source ) => {
-			const copy = cloneBlock( block );
+			const copy = freshCopy( block );
 			let rootClientId = data.rootId;
 			let index = data.blocks.length;
 
@@ -1403,28 +1960,57 @@
 
 		// Arrow keys, Home and End move both the selection and the focus (roving tabindex).
 		const moveSelection = ( event ) => {
-			const index = revisions.findIndex( ( revision ) => revision.id === selectedId );
+			const index = listed.findIndex( ( revision ) => revision.id === selectedId );
 			const targets = {
 				ArrowDown: index + 1,
 				ArrowUp: index - 1,
 				Home: 0,
-				End: revisions.length - 1,
+				End: listed.length - 1,
 			};
 			if ( ! ( event.key in targets ) ) {
 				return;
 			}
 			event.preventDefault();
-			const next = revisions[ targets[ event.key ] ];
+			const next = listed[ targets[ event.key ] ];
 			if ( next ) {
 				setSelectedId( next.id );
 				setFocusText( '' );
 				window.requestAnimationFrame( () => {
-					const option = document.getElementById( 'abr-revision-' + next.id );
+					const option = document.getElementById( 'axle-block-restore-revision-' + next.id );
 					if ( option ) {
 						option.focus();
 					}
 				} );
 			}
+		};
+
+		// Replaces the selected block, all of it or only its content or styling.
+		const restoreBlock = ( mode, block ) => {
+			const copy = freshCopy( block, clientId );
+			replaceBlock( clientId, copy );
+			done( mode, copy );
+		};
+
+		// Puts a version next to the selected block instead of over it.
+		const insertBelowBlock = ( block ) => {
+			const copy = freshCopy( block );
+			insertBlocks( [ copy ], target.index + 1, target.rootClientId );
+			done( 'insert-after', copy );
+		};
+
+		// Copies a version's markup, to paste into this post or another one.
+		const copyBlock = ( block ) => {
+			const markup = serialize( [ block ] );
+			const failed = () => createErrorNotice( __( 'Could not copy the block. Your browser did not allow it. Use "Insert below as a copy" instead.', 'axle-block-restore' ), { type: 'snackbar' } );
+
+			if ( ! window.navigator.clipboard || ! window.navigator.clipboard.writeText ) {
+				failed();
+				return;
+			}
+			window.navigator.clipboard.writeText( markup ).then(
+				() => createSuccessNotice( __( 'Block copied. Paste it into any post.', 'axle-block-restore' ), { type: 'snackbar' } ),
+				failed
+			);
 		};
 
 		let body;
@@ -1445,7 +2031,7 @@
 				sprintf( __( 'This %s has no revisions yet. WordPress saves one each time it is updated.', 'axle-block-restore' ), data.post.noun )
 			);
 		} else if ( ! selected ) {
-			body = el( 'p', { className: 'abr-loading' }, el( Spinner ), ' ', __( 'Loading revisions…', 'axle-block-restore' ) );
+			body = el( 'p', { className: 'axle-block-restore-loading', role: 'status', 'aria-busy': 'true' }, el( Spinner ), ' ', __( 'Loading revisions…', 'axle-block-restore' ) );
 		} else if ( target ) {
 			body = el( BlockVersions, {
 				key: selected.id,
@@ -1453,16 +2039,8 @@
 				target,
 				query: focusText,
 				focusText,
-				onRestore: ( mode, block ) => {
-					const copy = cloneBlock( block );
-					replaceBlock( clientId, copy );
-					done( mode, copy );
-				},
-				onInsertAfter: ( block ) => {
-					const copy = cloneBlock( block );
-					insertBlocks( [ copy ], target.index + 1, target.rootClientId );
-					done( 'insert-after', copy );
-				},
+				onRestore: restoreBlock,
+				onInsertAfter: insertBelowBlock,
 				onRestoreInner: restoreInner,
 			} );
 		} else {
@@ -1473,18 +2051,59 @@
 				query: focusText,
 				focusText,
 				onReplaceAt: ( block, index ) => {
-					const copy = cloneBlock( block );
+					const copy = freshCopy( block, data.blocks[ index ].clientId );
 					replaceBlock( data.blocks[ index ].clientId, copy );
 					done( 'replace-at', copy );
 				},
 				onInsertAt: ( block, index ) => {
-					const copy = cloneBlock( block );
-					insertBlocks( [ copy ], Math.min( index, data.blocks.length ) );
+					const copy = freshCopy( block );
+					insertBlocks( [ copy ], Math.min( index, data.blocks.length ), data.rootId );
 					done( 'insert-at', copy );
+				},
+				onInsertBelow: ( block, index ) => {
+					const copy = freshCopy( block );
+					insertBlocks( [ copy ], Math.min( index + 1, data.blocks.length ), data.rootId );
+					done( 'insert-below', copy );
 				},
 				onRestoreInner: restoreInner,
 			} );
 		}
+
+		// One row of the revision list: a saved revision, your own autosave, or somebody else's unsaved work.
+		const renderOption = ( revision ) => {
+			const own = isAutosave( revision ) && ! revision.foreignAutosave;
+			const count = differences[ revision.id ];
+			const who = revision.foreignAutosave ? revision.axle_block_restore_author || __( 'Someone', 'axle-block-restore' ) : revision.axle_block_restore_author;
+
+			return el(
+				Button,
+				{
+					key: revision.id,
+					id: 'axle-block-restore-revision-' + revision.id,
+					role: 'option',
+					'aria-selected': revision.id === selectedId,
+					// Only the selected option is in the tab order; the arrow keys reach the rest.
+					tabIndex: revision.id === selectedId ? 0 : -1,
+					// Core's pressed look, as a class: aria-pressed is not allowed on an option.
+					className: 'axle-block-restore-revision' + ( revision.id === selectedId ? ' is-selected is-pressed' : '' ),
+					onClick: () => {
+						setSelectedId( revision.id );
+						setFocusText( '' );
+					},
+				},
+				el( 'span', { className: 'axle-block-restore-revision__date' }, el( When, { value: revision.when, format: dateFormat } ), who && ' · ' + who ),
+				el(
+					'span',
+					{ className: 'axle-block-restore-revision__meta' },
+					revision.foreignAutosave && el( 'span', { className: 'axle-block-restore-tag' }, __( 'Unsaved', 'axle-block-restore' ) ),
+					own && el( 'span', { className: 'axle-block-restore-tag' }, __( 'Autosave', 'axle-block-restore' ) ),
+					count
+						? /* translators: %d: number of differences. */
+						  sprintf( _n( '%d difference', '%d differences', count, 'axle-block-restore' ), count )
+						: __( 'Same as now', 'axle-block-restore' )
+				)
+			);
+		};
 
 		const searching = query.trim().length >= 2;
 		const copyTypes = useMemo( copyPostTypes, [] );
@@ -1492,9 +2111,30 @@
 			{ name: 'revisions', title: __( 'By revision', 'axle-block-restore' ) },
 			{ name: 'removed', title: __( 'Removed blocks', 'axle-block-restore' ) },
 		];
+		if ( target ) {
+			tabs.splice( 1, 0, { name: 'history', title: __( 'Block history', 'axle-block-restore' ) } );
+		}
 		if ( copyTypes.length ) {
 			tabs.push( { name: 'other', title: __( 'Another post', 'axle-block-restore' ) } );
 		}
+		const historyPane = target
+			? el( BlockHistory, {
+					target,
+					blocks: data.blocks,
+					revisions,
+					loading,
+					error,
+					none,
+					hasMore,
+					loadMore,
+					retry,
+					noun: data.post.noun,
+					linkedRevision,
+					onRestore: restoreBlock,
+					onInsertAfter: insertBelowBlock,
+					onCopy: copyBlock,
+			  } )
+			: null;
 		const removedPane = el( RemovedBlocks, {
 			revisions,
 			loading,
@@ -1514,23 +2154,31 @@
 		return el(
 			Modal,
 			{
-				title: target
-					/* translators: %s: block type, e.g. "Paragraph". */
-					? sprintf( __( 'Restore this %s from a revision', 'axle-block-restore' ), target.title )
-					: __( 'Restore blocks from a revision', 'axle-block-restore' ),
+				title: modalTitle( view, target ),
 				onRequestClose: onClose,
 				size: 'large',
-				className: 'abr-modal',
+				className: 'axle-block-restore-modal',
 			},
+			linkMissing &&
+				el(
+					Notice,
+					{ status: 'info', onRemove: () => setLinkMissing( false ) },
+					link && link.missingBlock
+						? __( 'The block that link points to is not in this post any more. Here is the revision it names.', 'axle-block-restore' )
+						: __( 'That revision is not in this post. Here are its revisions.', 'axle-block-restore' )
+				),
 			el(
 				TabPanel,
 				{
-					className: 'abr-tabs',
+					className: 'axle-block-restore-tabs',
 					tabs: tabs,
 					initialTabName: view,
 					onSelect: setView,
 				},
 				( tab ) => {
+					if ( 'history' === tab.name ) {
+						return historyPane;
+					}
 					if ( 'removed' === tab.name ) {
 						return removedPane;
 					}
@@ -1542,7 +2190,7 @@
 						null,
 						el(
 							'div',
-							{ className: 'abr-search', ref: rootRef },
+							{ className: 'axle-block-restore-search', ref: rootRef },
 							el( SearchControl, {
 								label: __( 'Find text in old revisions', 'axle-block-restore' ),
 								placeholder: target
@@ -1569,51 +2217,50 @@
 							  } )
 							: el(
 									'div',
-									{ className: 'abr-layout' },
+									{ className: 'axle-block-restore-layout' },
 									el(
 										'div',
 										{
-											className: 'abr-revisions',
+											className: 'axle-block-restore-revisions',
 											role: 'listbox',
 											'aria-label': __( 'Revisions', 'axle-block-restore' ),
 											onKeyDown: moveSelection,
 										},
-										revisions.map( ( revision ) => {
-											const isAutosave = revision.slug && revision.slug.indexOf( '-autosave-' ) !== -1;
-											const count = differences[ revision.id ];
-	
-											return el(
-												Button,
-												{
-													key: revision.id,
-													id: 'abr-revision-' + revision.id,
-													role: 'option',
-													'aria-selected': revision.id === selectedId,
-													// Only the selected option is in the tab order; the arrow keys reach the rest.
-													tabIndex: revision.id === selectedId ? 0 : -1,
-													// Core's pressed look, as a class: aria-pressed is not allowed on an option.
-													className: 'abr-revision' + ( revision.id === selectedId ? ' is-selected is-pressed' : '' ),
-													onClick: () => {
-														setSelectedId( revision.id );
-														setFocusText( '' );
-													},
-												},
-												el( 'span', { className: 'abr-revision__date' }, labelFor( revision ) ),
-												el(
-													'span',
-													{ className: 'abr-revision__meta' },
-													isAutosave && el( 'span', { className: 'abr-tag' }, __( 'Autosave', 'axle-block-restore' ) ),
-													count
-														/* translators: %d: number of differences. */
-														? sprintf( _n( '%d difference', '%d differences', count, 'axle-block-restore' ), count )
-														: __( 'Same as now', 'axle-block-restore' )
-												)
-											);
-										} ),
-										loading && el( 'p', { className: 'abr-loading' }, el( Spinner ), ' ', __( 'Loading revisions…', 'axle-block-restore' ) ),
+										autosaves.length > 0 &&
+											el(
+												'div',
+												{ role: 'group', 'aria-label': __( 'Unsaved work from other people', 'axle-block-restore' ), className: 'axle-block-restore-revisions__group' },
+												el( 'p', { className: 'axle-block-restore-revisions__heading', 'aria-hidden': 'true' }, __( 'Unsaved work from other people', 'axle-block-restore' ) ),
+												autosaves.map( renderOption )
+											),
+										autosaves.length > 0
+											? el(
+													'div',
+													{ role: 'group', 'aria-label': __( 'Saved revisions', 'axle-block-restore' ), className: 'axle-block-restore-revisions__group' },
+													el( 'p', { className: 'axle-block-restore-revisions__heading', 'aria-hidden': 'true' }, __( 'Saved revisions', 'axle-block-restore' ) ),
+													revisions.map( renderOption )
+											  )
+											: revisions.map( renderOption ),
+										loading && el( 'p', { className: 'axle-block-restore-loading', role: 'status', 'aria-busy': 'true' }, el( Spinner ), ' ', __( 'Loading revisions…', 'axle-block-restore' ) ),
 										hasMore && ! loading && el( Button, { variant: 'link', onClick: loadMore }, __( 'Load older revisions', 'axle-block-restore' ) )
 									),
-									el( 'div', { className: 'abr-blocks' }, body )
+									el(
+										'div',
+										{ className: 'axle-block-restore-blocks' },
+										selected &&
+											selected.foreignAutosave &&
+											el(
+												Notice,
+												{ status: 'info', isDismissible: false, className: 'axle-block-restore-autosave-note' },
+												sprintf(
+													/* translators: 1: name of the person, 2: how long ago, e.g. "5 minutes ago". */
+													__( 'This is unsaved work by %1$s, from %2$s. WordPress replaces it the next time that person edits, so take what you need now.', 'axle-block-restore' ),
+													selected.axle_block_restore_author || __( 'someone', 'axle-block-restore' ),
+													labelFor( selected )
+												)
+											),
+										body
+									)
 							  )
 					);
 				}
@@ -1621,8 +2268,69 @@
 		);
 	}
 
+	/**
+	 * Works out what a history link points at, in the post as it is now.
+	 *
+	 * With a revision, `path` is the block's position in that revision, and the matcher finds
+	 * the same block in the post now. Without one, `path` is the position in the post now.
+	 * An anchor or client ID names the block directly.
+	 *
+	 * @param {{revision: number, path: number[], anchor: string, clientId: string}} link From parseDeepLink().
+	 * @return {Promise<{clientId: (string|null), revision: number, missing: boolean, missingBlock: boolean}>} What to open.
+	 */
+	function resolveDeepLink( link ) {
+		const reader = wp.data.select( 'core/block-editor' );
+		const entity = resolveEntity( wp.data.select, null );
+		const blocks = reader.getBlocks();
+		const flat = matching.flatten( blocks );
+		const here = ( path ) => flat.find( ( item ) => item.path.join( '.' ) === path.join( '.' ) );
+		const wanted = !! ( link.clientId || link.anchor || link.path.length );
+		const result = ( found ) => ( {
+			clientId: found ? found.block.clientId : null,
+			revision: link.revision,
+			missing: wanted && ! found,
+			missingBlock: wanted && ! found,
+		} );
+		let found = null;
+
+		if ( link.clientId ) {
+			found = flat.find( ( item ) => item.block.clientId === link.clientId ) || null;
+		}
+		if ( ! found && link.anchor ) {
+			found = flat.find( ( item ) => item.block.attributes && item.block.attributes.anchor === link.anchor ) || null;
+		}
+		if ( found || ! link.path.length ) {
+			return Promise.resolve( result( found ) );
+		}
+		if ( ! link.revision ) {
+			return Promise.resolve( result( here( link.path ) || null ) );
+		}
+
+		return wp.data
+			.resolveSelect( 'core' )
+			.getPostType( entity.postType )
+			.then( ( postType ) =>
+				wp.apiFetch( {
+					path: addQueryArgs( `/${ ( postType && postType.rest_namespace ) || 'wp/v2' }/${ postType.rest_base }/${ entity.id }/revisions/${ link.revision }`, { context: 'edit', _fields: 'id,author,slug,content.raw' } ),
+				} )
+			)
+			.then( ( revision ) => {
+				const node = matching.blockAt( { innerBlocks: parse( ( revision.content && revision.content.raw ) || '' ) }, link.path );
+				if ( ! node ) {
+					return result( null );
+				}
+				const tracked = Object.assign( describe( node ), { path: link.path } );
+				const items = flat.map( ( item ) => Object.assign( describe( item.block ), { path: item.path } ) );
+				const counterpart = matching.findCounterpart( items, tracked, matching.historySettings( historySettings() ), [] );
+
+				return result( counterpart ? here( counterpart.path ) : null );
+			} )
+			.catch( () => result( null ) );
+	}
+
 	window.axleBlockRestore = window.axleBlockRestore || {};
 	window.axleBlockRestore.RestoreModal = RestoreModal;
+	window.axleBlockRestore.resolveDeepLink = resolveDeepLink;
 	window.axleBlockRestore.resolveEntity = resolveEntity;
 	window.axleBlockRestore.isSupported = isSupported;
 } )( window.wp, window.axleBlockRestore.matching );
