@@ -4,7 +4,7 @@ Tags: revisions, block editor, undo, restore, blocks
 Requires at least: 6.6
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.3.0
+Stable tag: 3.3.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -27,7 +27,7 @@ Part of [Axle](https://axlewp.com/) by AryanX, a family of free plugins for runn
 
 **See every version of one block**
 
-Not sure who changed the pricing paragraph, or what it said last month? Select the block, open its menu (⋮) and choose **Block history**. You see only the revisions where that block changed, newest first, with who saved each one, when, and the words that changed. A block that was removed and added back shows both. From any entry you can preview that version, restore it, insert it below as a copy, or copy it to paste into another post. Long histories load a page of revisions at a time, with a count, and stop at 200 revisions until you ask to look further back.
+To see who changed a paragraph and what it said last month, select the block, open its menu (⋮) and choose **Block history**. You see only the revisions where that block changed, newest first, with who saved each one, when, and the words that changed. A block that was removed and added back shows both. From any entry you can preview that version, restore it, insert it below as a copy, or copy it to paste into another post. Long histories load a page of revisions at a time, with a count, and stop at 200 revisions until you ask to look further back.
 
 **Put a version next to the current block**
 
@@ -41,11 +41,11 @@ Every restore has **Insert below as a copy**. The old version goes under the cur
 
 **Catch a deletion before it sticks**
 
-Deleted a section by mistake and kept typing? While you edit, the document sidebar says how many blocks with text you removed since the last save, with **Show them**. They are listed first under **Removed blocks**, each with **Put it back where it was**. This works from the editor's own copy of the last save, so it needs no revisions. If a save removes a whole section (three or more blocks with text, 100 words, or a block with an anchor), a notice after the save offers them back. Short lines you delete in normal editing never trigger it.
+While you edit, the document sidebar says how many blocks with text you removed since the last save, with **Show them**. They are listed first under **Removed blocks**, each with **Put it back where it was**. This works from the editor's own copy of the last save, so it needs no revisions. If a save removes a whole section (three or more blocks with text, 100 words, or a block with an anchor), a notice after the save offers them back. Short lines you delete in normal editing never trigger it.
 
 **Find text you deleted**
 
-Can't remember which revision had the sentence you need? Type a few words into "Find text in old revisions". Every block that contained them is listed, with how many revisions it appears in. Click one to jump to it.
+Type a few words into "Find text in old revisions". Every block that contained them is listed, with how many revisions it appears in. Click one to jump to it.
 
 **See what was removed recently**
 
@@ -79,7 +79,7 @@ Every restore is a normal edit: press Ctrl+Z (⌘Z on a Mac) to undo it, and not
 
 * "Show changes" highlights the words that differ between the block now and its old version.
 * Previews show each block as it looked in that revision.
-* Each revision shows who saved it and how many blocks differ from now. Autosaves are labelled, and the window opens on the newest revision that actually differs.
+* Each revision shows who saved it and how many blocks differ from now. Autosaves are labelled, and the window opens on the newest revision that differs.
 * Works with any block, including blocks from other plugins, and with every post type that has revisions.
 * Revisions are loaded without rendering them on the server, so posts with many revisions open quickly.
 * For developers and agents: WP-CLI commands (`wp axle-block-restore`) that find and restore blocks, read-only abilities that list revisions, find text and read the history of a block, and a Site Health test that warns when a post type keeps no revisions.
@@ -89,6 +89,8 @@ No settings and nothing stored in the database.
 Free and open source under the GPL. No pro version, no upsells, no ads in wp-admin, no tracking. And it stays that way.
 
 **Try it before you install.** [try.axlewp.com/axle-block-restore](https://try.axlewp.com/axle-block-restore) opens a private WordPress in your browser with this plugin and some demo content.
+
+**Every hook** is in the [guide on axlewp.com](https://axlewp.com/docs/axle-block-restore/).
 
 == Frequently Asked Questions ==
 
@@ -147,6 +149,9 @@ Attributes with `role: content` in a block's `block.json`, and text read from th
 7. A colleague's unsaved work, listed first in the revision list, with its age.
 
 == Changelog ==
+
+= 3.3.1 =
+* Fix: make two strings translate correctly
 
 = 3.3.0 =
 * New: catch blocks removed since the last save, and open the restore window from the document sidebar
